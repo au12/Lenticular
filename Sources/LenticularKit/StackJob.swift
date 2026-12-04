@@ -108,7 +108,7 @@ public final class StackJob: ObservableObject, Identifiable {
         let token = cancelToken
         let startedAt = started
         Diagnostics.event("job.start", ["frames": .int(frames.count), "formats": .string(formats.map(\.rawValue).joined(separator: ","))])
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task.detached(priority: .userInitiated) { [self] in
             let throttle = Throttle()
             do {
                 // 1. decode, a few files at a time
@@ -134,7 +134,6 @@ public final class StackJob: ObservableObject, Identifiable {
                         }
                         lock.lock(); done += 1; let n = done; lock.unlock()
                         Task { @MainActor in
-                            guard let self else { return }
                             self.frameStates[i] = state
                             self.fraction = 0.15 * Double(n) / Double(frames.count)
                             self.detail = "Read \(n) of \(frames.count) RAW files"
@@ -150,8 +149,8 @@ public final class StackJob: ObservableObject, Identifiable {
                 // 2. stack
                 let engine = Engines.best(allowGPU: allowGPU)
                 await MainActor.run {
-                    self?.phase = .stacking
-                    self?.engineName = engine.name
+                    self.phase = .stacking
+                    self.engineName = engine.name
                 }
                 let pipeline = StackPipeline(engine: engine)
                 var s = settings
@@ -159,14 +158,12 @@ public final class StackJob: ObservableObject, Identifiable {
                 let result = try pipeline.run(inputs, settings: s, cancel: token) { p in
                     guard throttle.ready(p.stage == .done) else { return }
                     Task { @MainActor in
-                        guard let self else { return }
                         self.stage = p.stage
                         self.fraction = 0.15 + 0.75 * p.fraction
                         self.detail = p.detail
                     }
                 }
                 await MainActor.run {
-                    guard let self else { return }
                     for f in result.frames where f.index < order.count {
                         self.frameStates[order[f.index]] = f.kept ? .aligned : .rejected(f.reason ?? "Left out")
                     }
@@ -184,7 +181,7 @@ public final class StackJob: ObservableObject, Identifiable {
                 for (k, f) in formats.enumerated() {
                     if token.isCancelled { throw StackError.cancelled }
                     let url = StackJob.unique(outputFolder.appendingPathComponent(Exporter.fileName(base: base, scale: result.scale, format: f)))
-                    await MainActor.run { self?.detail = "Writing \(url.lastPathComponent)" }
+                    await MainActor.run { self.detail = "Writing \(url.lastPathComponent)" }
                     do {
                         if f.needsPlatformEncoder {
                             try Imaging.write(result.image, format: f, context: ctx, to: url)
@@ -198,13 +195,12 @@ public final class StackJob: ObservableObject, Identifiable {
                         throw error
                     }
                     let frac = 0.9 + 0.08 * Double(k + 1) / Double(max(1, formats.count))
-                    await MainActor.run { self?.fraction = frac }
+                    await MainActor.run { self.fraction = frac }
                 }
 
                 // 4. previews
                 let jr = StackJob.makeResult(result, reference: refInput, outputs: outputs, elapsed: Date().timeIntervalSince(startedAt))
                 await MainActor.run {
-                    guard let self else { return }
                     self.result = jr
                     self.fraction = 1
                     self.stage = .done
@@ -216,9 +212,9 @@ public final class StackJob: ObservableObject, Identifiable {
             } catch {
                 let cancelled = (error as? StackError) == .cancelled || token.isCancelled
                 Diagnostics.event(cancelled ? "job.cancelled" : "stack.failed", ["error": .string(error.localizedDescription)])
+                let message = error.localizedDescription
                 await MainActor.run {
-                    guard let self else { return }
-                    self.phase = cancelled ? .cancelled : .failed(error.localizedDescription)
+                    self.phase = cancelled ? .cancelled : .failed(message)
                     self.finished = Date()
                     self.onFinish?(self)
                 }
@@ -229,12 +225,11 @@ public final class StackJob: ObservableObject, Identifiable {
     /// A merge of in-memory frames (demo mode, the GPU check) without export.
     public func startInMemory(_ inputs: [StackInput], settings: StackSettings, allowGPU: Bool) {
         let token = cancelToken
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task.detached(priority: .userInitiated) { [self] in
             let throttle = Throttle()
             do {
                 let engine = Engines.best(allowGPU: allowGPU)
                 await MainActor.run {
-                    guard let self else { return }
                     self.phase = .stacking
                     self.engineName = engine.name
                     self.frameStates = Array(repeating: .decoded, count: inputs.count)
@@ -242,14 +237,13 @@ public final class StackJob: ObservableObject, Identifiable {
                 let result = try StackPipeline(engine: engine).run(inputs, settings: settings, cancel: token) { p in
                     guard throttle.ready(p.stage == .done) else { return }
                     Task { @MainActor in
-                        self?.stage = p.stage
-                        self?.fraction = 0.1 + 0.9 * p.fraction
-                        self?.detail = p.detail
+                        self.stage = p.stage
+                        self.fraction = 0.1 + 0.9 * p.fraction
+                        self.detail = p.detail
                     }
                 }
                 let jr = StackJob.makeResult(result, reference: inputs[result.referenceIndex], outputs: [], elapsed: 0)
                 await MainActor.run {
-                    guard let self else { return }
                     for f in result.frames where f.index < self.frameStates.count {
                         self.frameStates[f.index] = f.kept ? .aligned : .rejected(f.reason ?? "Left out")
                     }
@@ -261,9 +255,10 @@ public final class StackJob: ObservableObject, Identifiable {
                     self.onFinish?(self)
                 }
             } catch {
+                let message = error.localizedDescription
                 await MainActor.run {
-                    self?.phase = .failed(error.localizedDescription)
-                    self?.finished = Date()
+                    self.phase = .failed(message)
+                    self.finished = Date()
                 }
             }
         }

@@ -6,6 +6,7 @@ public enum Bursts {
     public struct Burst: Identifiable, Sendable {
         public var id: String { frames.first?.id ?? UUID().uuidString }
         public var frames: [FrameInfo]
+        public init(frames: [FrameInfo]) { self.frames = frames }
         public var title: String {
             guard let f = frames.first else { return "Empty" }
             let df = DateFormatter()
