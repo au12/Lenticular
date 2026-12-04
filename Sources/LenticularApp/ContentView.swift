@@ -246,12 +246,30 @@ struct BurstDetail: View {
 struct JobDetail: View {
     @ObservedObject var burst: BurstItem
     @ObservedObject var job: StackJob
+    /// The merge animation plays for a moment before the result slides in.
+    @State private var revealed = false
+
     var body: some View {
+        content
+            .onAppear { if job.phase == .done { revealed = true } }
+            .onChange(of: job.phase) { phase in
+                guard phase == .done else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    withAnimation(.easeInOut(duration: 0.5)) { revealed = true }
+                }
+            }
+    }
+
+    @ViewBuilder var content: some View {
         switch job.phase {
         case .decoding, .stacking, .exporting:
             ProcessingView(burst: burst, job: job)
         case .done:
-            if let r = job.result { ResultView(burst: burst, job: job, result: r) } else { ProcessingView(burst: burst, job: job) }
+            if let r = job.result, revealed {
+                ResultView(burst: burst, job: job, result: r).transition(.opacity.combined(with: .scale(scale: 1.02)))
+            } else {
+                ProcessingView(burst: burst, job: job)
+            }
         case .failed(let message):
             FailedView(burst: burst, message: message)
         case .cancelled:

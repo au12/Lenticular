@@ -74,6 +74,7 @@ struct ProcessingView: View {
             .frame(height: 360)
             .onAppear { animator.sync(job.frameStates, done: job.phase == .done) }
             .onChange(of: job.frameStates) { animator.sync($0, done: job.phase == .done) }
+            .onChange(of: job.phase) { animator.sync(job.frameStates, done: $0 == .done) }
 
             VStack(spacing: 8) {
                 Text(headline).font(.system(size: 26, weight: .bold, design: .rounded))

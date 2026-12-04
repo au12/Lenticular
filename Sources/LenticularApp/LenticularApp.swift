@@ -64,9 +64,16 @@ struct LenticularMain: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    private var termSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        // SIGTERM (kill, pkill, launchd) is a polite request to quit: end the session cleanly
+        signal(SIGTERM, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        src.setEventHandler { NSApp.terminate(nil) }
+        src.resume()
+        termSource = src
         // CI: render the stacking animation to PNG frames, then quit
         if let dir = Demo.argument("--render-animation") {
             Task { @MainActor in

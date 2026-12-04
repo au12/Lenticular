@@ -50,6 +50,7 @@ enum Demo {
             }
             var settings = StackSettings()
             settings.scale = 2
+            job.preferredLoupe = CGPoint(x: 0.79, y: 0.28)       // the resolution star
             job.startInMemory(inputs, settings: settings, allowGPU: Preferences.shared.useGPU)
             waitThenCapture(job)
         case "settings":

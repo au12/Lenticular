@@ -59,3 +59,54 @@ extension RGBImage {
         return f > 1 ? downsampled(by: f) : self
     }
 }
+
+/// False-colour suppression: a 3×3 median on the colour differences (R−G, B−G), the classic raw
+/// converter pass. Real colour edges barely move at this resolution; moiré colour fringes in fine
+/// repeating detail (fabric, feathers, distant brickwork) disappear.
+public enum FalseColor {
+    public static func suppress(_ img: inout RGBImage, passes: Int = 1) {
+        let w = img.width, h = img.height
+        guard w > 4, h > 4, passes > 0 else { return }
+        for _ in 0..<passes {
+            var rg = [Float](repeating: 0, count: w * h), bg = rg
+            img.data.withUnsafeBufferPointer { src in
+                let s = src.baseAddress!
+                for i in 0..<(w * h) { rg[i] = s[i * 3] - s[i * 3 + 1]; bg[i] = s[i * 3 + 2] - s[i * 3 + 1] }
+            }
+            rg.withUnsafeBufferPointer { rgb in
+                bg.withUnsafeBufferPointer { bgb in
+                    img.data.withUnsafeMutableBufferPointer { out in
+                        let R = rgb.baseAddress!, B = bgb.baseAddress!, o = out.baseAddress!
+                        Parallel.bands(h - 2) { rows in
+                            var a = [Float](repeating: 0, count: 9), b = a
+                            for yy in rows {
+                                let y = yy + 1
+                                for x in 1..<(w - 1) {
+                                    var k = 0
+                                    for dy in -1...1 {
+                                        let row = (y + dy) * w + x
+                                        for dx in -1...1 { a[k] = R[row + dx]; b[k] = B[row + dx]; k += 1 }
+                                    }
+                                    let i = y * w + x
+                                    let g = o[i * 3 + 1]
+                                    o[i * 3] = g + median9(&a)
+                                    o[i * 3 + 2] = g + median9(&b)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(__always) static func median9(_ v: inout [Float]) -> Float {
+        // partial selection: the 5th smallest of nine
+        for i in 0..<5 {
+            var m = i
+            for j in (i + 1)..<9 where v[j] < v[m] { m = j }
+            if m != i { v.swapAt(i, m) }
+        }
+        return v[4]
+    }
+}

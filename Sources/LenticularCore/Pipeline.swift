@@ -72,6 +72,8 @@ public struct StackSettings: Codable, Sendable, Equatable {
     public var excludedFrames: Set<Int> = []
     /// Beyond this many frames the extra ones add little but memory; the sharpest are kept.
     public var maxFrames: Int? = 30
+    /// Median on the colour differences after merging (removes moiré colour in fine repeating detail).
+    public var suppressFalseColor = true
     public init() {}
 }
 
@@ -554,6 +556,11 @@ public final class StackPipeline {
             if !repaired.isEmpty {
                 Diagnostics.event("verify.repaired", ["tiles": .int(repaired.count)])
             }
+        }
+
+        if settings.suppressFalseColor {
+            report(.verifying, 0.97, "")
+            stage("falsecolor") { FalseColor.suppress(&image) }
         }
 
         // ---------------------------------------------------------------- report

@@ -38,7 +38,7 @@ struct ResultView: View {
         }
         .onAppear {
             celebrateFrom = Date()
-            if loupePoint == nil { loupePoint = result.bestLoupePoint }
+            if loupePoint == nil { loupePoint = job.preferredLoupe ?? result.bestLoupePoint }
         }
     }
 }

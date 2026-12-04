@@ -83,6 +83,8 @@ public final class StackJob: ObservableObject, Identifiable {
     @Published public private(set) var started = Date()
     @Published public private(set) var finished: Date?
     public var onFinish: ((StackJob) -> Void)?
+    /// Where the result view's loupe should start (nil: the most detailed spot).
+    public var preferredLoupe: CGPoint?
     let cancelToken = CancelToken()
 
     public init(frames: [FrameItem]) {
