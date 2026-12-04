@@ -151,6 +151,14 @@ public final class MetalMergeEngine: MergeEngine {
         let defectBuf = try buffer(defectWords, "defects")
         let gainBuf = try buffer(gainValues, "brightness")
         let cfa = ref.cfa.colors.map { UInt32($0) }
+        // lateral chromatic aberration: flag, centre, radius, then red and blue (tx, ty, a, b)
+        var caParams = [UInt32](repeating: 0, count: 12)
+        if let ca = settings.chromaticAberration {
+            let values: [Double] = [ca.cx, ca.cy, ca.radius, ca.red.tx, ca.red.ty, ca.red.a, ca.red.b,
+                                    ca.blue.tx, ca.blue.ty, ca.blue.a, ca.blue.b]
+            caParams = [1]
+            for v in values { caParams.append(Float(v).bitPattern) }
+        }
 
         // render each rect in tiles (short command buffers keep the display responsive)
         let tileSize = 1024
@@ -167,7 +175,7 @@ public final class MetalMergeEngine: MergeEngine {
                 while tx < rect.width {
                     if cancelled() { throw StackError.cancelled }
                     let w = min(tileSize, rect.width - tx), h = min(tileSize, rect.height - ty)
-                    let params: [UInt32] = [
+                    var params: [UInt32] = [
                         UInt32(frames.count), UInt32(mw), UInt32(mh), UInt32(pw), UInt32(ph),
                         UInt32(flow0.gridWidth), UInt32(flow0.gridHeight), UInt32(flow0.tileSize),
                         UInt32(rect.x + tx), UInt32(rect.y + ty), UInt32(w), UInt32(h),
@@ -176,6 +184,7 @@ public final class MetalMergeEngine: MergeEngine {
                         cfa[0], cfa[1], cfa[2], cfa[3],
                         UInt32(unitGain.gridWidth), UInt32(unitGain.gridHeight), unitGain.cell.bitPattern,
                     ]
+                    params += caParams
                     guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
                         throw GPUError.commandBuffer("could not create a command buffer")
                     }
@@ -237,6 +246,11 @@ public final class MetalMergeEngine: MergeEngine {
         let precision = PrecisionMap(reference: burst.mosaics[0], parameters: .forSNR(16), noiseSigma: burst.mosaics[0].sqrtNoiseSigma())
         var settings = MergeSettings()
         settings.scale = 2
+        // colour fringing big enough to move the red and blue windows, so that path is checked too
+        settings.chromaticAberration = LateralCA(red: .init(tx: 0.12, ty: -0.07, a: 3e-3, b: 2e-3),
+                                                 blue: .init(tx: -0.1, ty: 0.08, a: -4e-3, b: -1e-3),
+                                                 cx: Double(spec.width) / 2, cy: Double(spec.height) / 2,
+                                                 radius: (Double(spec.width * spec.width + spec.height * spec.height)).squareRoot() / 2)
         let rect = PixelRect(x: 40, y: 30, width: 200, height: 150)
         var defects = DefectMap(width: spec.width, height: spec.height)
         defects.set(100, 60); defects.set(101, 61)
@@ -250,15 +264,19 @@ public final class MetalMergeEngine: MergeEngine {
             return (false, .infinity, "GPU render failed: \(error)")
         }
         finish()
-        var maxErr: Float = 0, sum: Float = 0
+        var maxErr: Float = 0, sum: Float = 0, outliers = 0
         for i in 0..<cpu.data.count {
             let e = abs(cpu.data[i] - gpu.data[i])
             maxErr = max(maxErr, e.isNaN ? .infinity : e)
+            if !(e < 5e-3) { outliers += 1 }
             sum += e
         }
         let mean = sum / Float(cpu.data.count)
-        let ok = maxErr < 5e-3 && mean < 2e-4
-        return (ok, maxErr, String(format: "max %.2e, mean %.2e", maxErr, mean))
+        // Float on the GPU, Double on the CPU: a sample position that lands right on a rounding
+        // boundary can pick a neighbouring window in one engine and not the other. A handful of such
+        // pixels is expected; a real mismatch is everywhere.
+        let ok = maxErr.isFinite && outliers <= cpu.data.count / 1000 && mean < 2e-4
+        return (ok, maxErr, String(format: "max %.2e, mean %.2e, %d off", maxErr, mean, outliers))
     }
 
     // MARK: kernel
@@ -276,6 +294,10 @@ public final class MetalMergeEngine: MergeEngine {
         uint cfa0, cfa1, cfa2, cfa3;
         uint gainGridWidth, gainGridHeight;
         float gainCell;
+        uint hasCA;
+        float caCx, caCy, caRadius;
+        float caRed[4];
+        float caBlue[4];
     };
 
     struct FrameGPU {
@@ -300,6 +322,17 @@ public final class MetalMergeEngine: MergeEngine {
         float a = g[uint(y0) * gw + uint(x0)], b = g[uint(y0) * gw + uint(x1)];
         float c = g[uint(y1) * gw + uint(x0)], d = g[uint(y1) * gw + uint(x1)];
         return (a + (b - a) * ax) * (1.0f - ay) + (c + (d - c) * ax) * ay;
+    }
+
+    // where `channel`'s samples saw what green saw at raw (x, y): lateral chromatic aberration
+    static float2 caOffset(constant Params& p, uint channel, float x, float y) {
+        if (p.hasCA == 0u || channel == 1u) return float2(0.0f);
+        float ux = x - p.caCx, uy = y - p.caCy;
+        float r2 = (ux * ux + uy * uy) / (p.caRadius * p.caRadius);
+        float tx, ty, s;
+        if (channel == 0u) { tx = p.caRed[0]; ty = p.caRed[1]; s = p.caRed[2] + p.caRed[3] * r2; }
+        else { tx = p.caBlue[0]; ty = p.caBlue[1]; s = p.caBlue[2] + p.caBlue[3] * r2; }
+        return float2(tx + s * ux, ty + s * uy);
     }
 
     static float2 flowAt(device const float2* fl, constant Params& p, float2 P) {
@@ -328,19 +361,34 @@ public final class MetalMergeEngine: MergeEngine {
         float X = (float(gid.x + p.rectX) + 0.5f) / p.scale;
         float Y = (float(gid.y + p.rectY) + 0.5f) / p.scale;
         float2 P = float2(X * 0.5f, Y * 0.5f);
-        int qx = clamp(int(P.x), 0, int(p.proxyWidth) - 1), qy = clamp(int(P.y), 0, int(p.proxyHeight) - 1);
-        uint qi = uint(qy) * p.proxyWidth + uint(qx);
+        // kernel shape and trust read bilinearly from the proxy grid (cell centres at i + 0.5)
+        float gpx = clamp(P.x - 0.5f, 0.0f, float(p.proxyWidth - 1)), gpy = clamp(P.y - 0.5f, 0.0f, float(p.proxyHeight - 1));
+        uint x0 = uint(gpx), y0 = uint(gpy);
+        uint x1 = min(x0 + 1u, p.proxyWidth - 1u), y1 = min(y0 + 1u, p.proxyHeight - 1u);
+        float bx = gpx - float(x0), by = gpy - float(y0);
+        uint i00 = y0 * p.proxyWidth + x0, i10 = y0 * p.proxyWidth + x1, i01 = y1 * p.proxyWidth + x0, i11 = y1 * p.proxyWidth + x1;
+        float w00 = (1.0f - bx) * (1.0f - by), w10 = bx * (1.0f - by), w01 = (1.0f - bx) * by, w11 = bx * by;
         uint plane = p.proxyWidth * p.proxyHeight;
-        float pxx = precision[qi], pyy = precision[plane + qi], pxy = precision[2 * plane + qi];
+        float pxx = precision[i00] * w00 + precision[i10] * w10 + precision[i01] * w01 + precision[i11] * w11;
+        float pyy = precision[plane + i00] * w00 + precision[plane + i10] * w10 + precision[plane + i01] * w01 + precision[plane + i11] * w11;
+        float pxy = precision[2 * plane + i00] * w00 + precision[2 * plane + i10] * w10 + precision[2 * plane + i01] * w01 + precision[2 * plane + i11] * w11;
         uint cfa[4] = { p.cfa0, p.cfa1, p.cfa2, p.cfa3 };
         float trust = 0.0f;
-        for (uint k = 0; k < p.frameCount; k++) trust += float(robust[frames[k].robustOffset + qi]) / 255.0f;
+        for (uint k = 0; k < p.frameCount; k++) {
+            uint o = frames[k].robustOffset;
+            trust += (float(robust[o + i00]) * w00 + float(robust[o + i10]) * w10 + float(robust[o + i01]) * w01 + float(robust[o + i11]) * w11) / 255.0f;
+        }
         float3 num = float3(0.0f), den = float3(0.0f);
         for (uint k = 0; k < p.frameCount; k++) {
             device const FrameGPU& f = frames[k];
-            float r = float(robust[f.robustOffset + qi]) / 255.0f;
+            uint ro = f.robustOffset;
+            float r = (float(robust[ro + i00]) * w00 + float(robust[ro + i10]) * w10 + float(robust[ro + i01]) * w01 + float(robust[ro + i11]) * w11) / 255.0f;
             float boost = 1.0f;
-            if (f.isRef != 0 && trust < p.frameThreshold) { r = max(r, 0.5f); boost = p.referenceBoost; }
+            if (f.isRef != 0 && trust < p.frameThreshold) {
+                r = max(r, 0.5f);
+                float deficit = min(1.0f, max(0.0f, 1.0f - trust / p.frameThreshold));
+                boost = 1.0f + (p.referenceBoost - 1.0f) * deficit;
+            }
             if (r < 0.004f) continue;
             float2 d = flowAt(flows + f.flowOffset, p, P);
             float ax = P.x + d.x, ay = P.y + d.y;
@@ -356,26 +404,33 @@ public final class MetalMergeEngine: MergeEngine {
             float fxx = (a * t11 + c * t21) / boost;
             float fxy = (a * t12 + c * t22) / boost;
             float fyy = (b * t12 + dd * t22) / boost;
-            int cx = int(round(fx - 0.5f)), cy = int(round(fy - 0.5f));
-            for (int oy = -1; oy <= 1; oy++) {
-                int iy = cy + oy;
-                if (iy < 0 || iy >= int(p.mosaicHeight)) continue;
-                float ddy = float(iy) + 0.5f - fy;
-                for (int ox = -1; ox <= 1; ox++) {
-                    int ix = cx + ox;
-                    if (ix < 0 || ix >= int(p.mosaicWidth)) continue;
-                    uint pix = uint(iy) * p.mosaicWidth + uint(ix);
-                    if (p.hasDefects != 0 && (defects[pix >> 5] & (1u << (pix & 31u))) != 0) continue;
-                    float ddx = float(ix) + 0.5f - fx;
-                    float dist2 = max(0.0f, fxx * ddx * ddx + 2.0f * fxy * ddx * ddy + fyy * ddy * ddy);
-                    float wt = r * exp(-0.5f * dist2);
-                    if (wt < 1e-7f) continue;
-                    float v = float(mosaics[f.mosaicOffset + pix]) * gain;
-                    uint col = cfa[(uint(iy) & 1u) * 2u + (uint(ix) & 1u)];
-                    if (col == 0u) { num.x += wt * v; den.x += wt; }
-                    else if (col == 1u) { num.y += wt * v; den.y += wt; }
-                    else { num.z += wt * v; den.z += wt; }
+            int rad = boost > 2.0f ? 2 : 1;      // the widened fallback kernel needs a 5×5 neighbourhood
+            for (uint channel = 0u; channel < 3u; channel++) {
+                float2 off = caOffset(p, channel, fx, fy);
+                float px = fx + off.x, py = fy + off.y;
+                int cx = int(round(px - 0.5f)), cy = int(round(py - 0.5f));
+                float n = 0.0f, dsum = 0.0f;
+                for (int oy = -rad; oy <= rad; oy++) {
+                    int iy = cy + oy;
+                    if (iy < 0 || iy >= int(p.mosaicHeight)) continue;
+                    float ddy = float(iy) + 0.5f - py;
+                    for (int ox = -rad; ox <= rad; ox++) {
+                        int ix = cx + ox;
+                        if (ix < 0 || ix >= int(p.mosaicWidth)) continue;
+                        if (cfa[(uint(iy) & 1u) * 2u + (uint(ix) & 1u)] != channel) continue;
+                        uint pix = uint(iy) * p.mosaicWidth + uint(ix);
+                        if (p.hasDefects != 0 && (defects[pix >> 5] & (1u << (pix & 31u))) != 0) continue;
+                        float ddx = float(ix) + 0.5f - px;
+                        float dist2 = max(0.0f, fxx * ddx * ddx + 2.0f * fxy * ddx * ddy + fyy * ddy * ddy);
+                        float wt = r * exp(-0.5f * dist2);
+                        if (wt < 1e-7f) continue;
+                        n += wt * float(mosaics[f.mosaicOffset + pix]) * gain;
+                        dsum += wt;
+                    }
                 }
+                if (channel == 0u) { num.x += n; den.x += dsum; }
+                else if (channel == 1u) { num.y += n; den.y += dsum; }
+                else { num.z += n; den.z += dsum; }
             }
         }
         uint o = (gid.y * p.rectWidth + gid.x) * 3u;

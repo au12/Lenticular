@@ -25,7 +25,8 @@
 | **Leaves out what hurts** | Blurry frames, frames from a different moment and frames that won't line up are dropped automatically, each with a plain-language reason. Partly soft frames count less exactly where they are soft. |
 | **Crops itself** | The result is trimmed to the area enough frames covered, so there are no ragged edges or half-merged borders. Keep the camera's aspect ratio or lock any other. |
 | **Verifies its own work** | After merging, the result is projected back into every frame; tiles where a frame disagrees are re-merged without it. |
-| **Sharp, not just clean** | Capture sharpening (Richardson-Lucy deconvolution, calibrated on simulated bursts) undoes the softness the merge itself adds, so the recovered detail shows at 100%. Flat areas stay smooth; turn it off if you sharpen in your raw editor. |
+| **Sharp, not just clean** | Capture sharpening (Richardson-Lucy deconvolution, calibrated on simulated bursts) undoes the softness the merge itself adds, so the recovered detail shows at 100%. Natural or Crisp, without halos: the result stays within the local range of the original, strong edges get less, flat areas none. Turn it off if you sharpen in your raw editor. |
+| **No colour fringes** | The lens's lateral chromatic aberration (red and blue imaged at slightly different sizes than green) is measured on the burst and corrected while the raw samples are gathered, before anything is interpolated, so fine detail towards the corners comes out without magenta and green edges. Colour speckles are cleaned up without letting thin lines take on the colour around them. |
 | **Knows a series when it sees one** | Files are grouped by camera, lens, settings and what the frames show, so a pause to re-brace doesn't split a burst. Merge bursts or split one by hand when you know better. |
 | **Files your editor wants** | Linear DNG (white balance stays editable), 16-bit TIFF in ProPhoto RGB or Display P3, 32-bit float TIFF, OpenEXR, JPEG and HEIF. Several at once. |
 | **Fast** | The merge runs on the GPU (Metal), checked against the CPU reference implementation the first time it runs on your Mac. RAW decoding is FlashRaw (Rust). |
@@ -99,13 +100,13 @@ RAW burst ─► FlashRaw decode ─► sharpness scoring ─► keypoints + mat
           ─► reference choice (largest crop × sharpness) ─► dense refinement + local flow (parallax)
           ─► per-pixel inverse search (alias-guarded) ─► brightness evening (moving vignetting)
           ─► per-pixel robustness (vs reference or consensus) ─► scale advice + auto-crop
-          ─► anisotropic kernel-regression merge on the GPU ─► verify & repair ─► false-colour suppression
-          ─► capture sharpening (deconvolution) ─► DNG / TIFF / EXR
+          ─► lateral chromatic aberration measured ─► anisotropic kernel-regression merge on the GPU
+          ─► verify & repair ─► false-colour suppression (brightness-guided) ─► capture sharpening ─► DNG / TIFF / EXR
 ```
 
 The merge follows *Handheld Multi-Frame Super-Resolution* (Wronski et al., SIGGRAPH 2019) and its open reference implementation (Lafenetre, Facciolo & Eboli, IPOL 2023): every raw Bayer sample of every frame is splatted onto the output grid through an anisotropic Gaussian kernel shaped by the local image structure (sharp across edges, long along them, smooth in flat areas), weighted by how much that pixel of that frame can be trusted. No demosaicing happens before the merge, which is why the result can hold detail no single frame has.
 
-Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement, noise- and alias-aware local flow followed by a per-pixel inverse search (in the spirit of DIS optical flow) that refuses to chase aliases, sharpness weighting per region, exposure matching and a smooth per-frame brightness correction for vignetting that moved with the camera, hot-pixel removal, auto-crop, a scale advisor, a verify-and-repair pass, false-colour suppression and capture sharpening.
+Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement, noise- and alias-aware local flow followed by a per-pixel inverse search (in the spirit of DIS optical flow) that refuses to chase aliases, sharpness weighting per region, exposure matching and a smooth per-frame brightness correction for vignetting that moved with the camera, lateral chromatic aberration correction inside the merge, a reference fallback that widens smoothly where few frames agree, hot-pixel removal, auto-crop, a scale advisor, a verify-and-repair pass, false-colour suppression and capture sharpening.
 
 Super-resolution lives or dies on alignment: a residual error of a few tenths of a pixel either blurs the merge or makes the robustness model reject the frame there, and the result falls back to the reference frame's own resolution — cleaner, but no sharper. On a real 10-frame handheld burst with parallax and a 280-pixel shake, the per-pixel pass cut the typical misalignment on the subject by 3–6×, which let all ten frames contribute instead of four.
 

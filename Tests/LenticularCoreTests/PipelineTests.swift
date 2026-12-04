@@ -29,7 +29,10 @@ final class PipelineTests: XCTestCase {
         spec.width = 512; spec.height = 340
         let (r, merged, single, _) = try run(spec)
         XCTAssertEqual(r.mergedFrameCount, spec.frames)
-        XCTAssertGreaterThan(merged, single + 4, "merged \(merged) dB vs single frame \(single) dB")
+        // (false-colour suppression keeps luminance as merged rather than copying green's detail into
+        // red and blue, which made ladders along thin lines in real photos; on this neutral chart
+        // that copying was worth about 0.4 dB)
+        XCTAssertGreaterThan(merged, single + 3.5, "merged \(merged) dB vs single frame \(single) dB")
     }
 
     func testAlignmentIsSubPixel() throws {

@@ -39,17 +39,33 @@ public struct MergeFrame: Sendable {
 public struct MergeSettings: Codable, Sendable {
     /// Output pixels per reference raw pixel (2 = twice the linear resolution).
     public var scale: Double = 2
-    /// Below this much accumulated trust, the reference fills in with a wider kernel.
+    /// Below this much accumulated trust, the reference fills in with a wider kernel (the reference
+    /// implementation's R_max).
     public var frameThreshold: Float = 4
-    public var referenceBoost: Float = 2
+    /// How much wider (in covariance) the reference's kernel gets where no frame helps at all; it
+    /// eases in as trust drops below the threshold (the reference implementation's C, used there
+    /// with a 5×5 neighbourhood). Few samples through a narrow kernel are what make colour
+    /// speckles and zippers.
+    public var referenceBoost: Float = 8
+    /// Lateral chromatic aberration of the lens (raw pixels), corrected while gathering samples.
+    public var chromaticAberration: LateralCA? = nil
     public init() {}
+
+    /// The reference's covariance factor for a given accumulated trust (1 = no change).
+    @inlinable public func fallbackBoost(trust: Float) -> Float {
+        guard trust < frameThreshold, frameThreshold > 0 else { return 1 }
+        let deficit = min(1, max(0, 1 - trust / frameThreshold))
+        return 1 + (referenceBoost - 1) * deficit
+    }
 }
 
 /// Kernel-regression merge on the CPU. The GPU version (LenticularKit) mirrors it exactly.
 ///
-/// For every output pixel and every frame: map the pixel into the frame, gather the 3×3 nearest raw
-/// samples, weight each by an anisotropic Gaussian (the precision map) times the frame's trust, and
-/// accumulate per colour. Output is linear camera RGB in the mosaic's units.
+/// For every output pixel and every frame: map the pixel into the frame, gather each colour's
+/// samples from the 3×3 raw pixels around where that colour saw the point (red and blue are moved by
+/// the lens's lateral chromatic aberration), weight each by an anisotropic Gaussian (the precision
+/// map) times the frame's trust, and accumulate per colour. Output is linear camera RGB in the
+/// mosaic's units.
 public enum CPUMerge {
     /// Renders `rect` (in output pixels) of the merged image.
     public static func render(frames: [MergeFrame], precision: PrecisionMap, settings: MergeSettings,
@@ -90,20 +106,30 @@ public enum CPUMerge {
                            defects: DefectMap?) -> (Float, Float, Float) {
         let P = Vec2(X / 2, Y / 2)
         let pw = precision.width, ph = precision.height
-        let qx = min(max(Int(P.x), 0), pw - 1), qy = min(max(Int(P.y), 0), ph - 1)
-        let qi = qy * pw + qx
-        let pxx = precision.xx[qi], pyy = precision.yy[qi], pxy = precision.xy[qi]
+        // Kernel shape and trust live on the proxy grid (one value per 2×2 raw quad). Read them
+        // bilinearly: looked up per cell, they would change in steps every two raw pixels.
+        let gx = min(max(P.x - 0.5, 0), Double(pw - 1)), gy = min(max(P.y - 0.5, 0), Double(ph - 1))
+        let x0 = Int(gx), y0 = Int(gy)
+        let x1 = min(x0 + 1, pw - 1), y1 = min(y0 + 1, ph - 1)
+        let ax = Float(gx - Double(x0)), ay = Float(gy - Double(y0))
+        let i00 = y0 * pw + x0, i10 = y0 * pw + x1, i01 = y1 * pw + x0, i11 = y1 * pw + x1
+        let w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay
+        @inline(__always) func lerp(_ v: [Float]) -> Float { v[i00] * w00 + v[i10] * w10 + v[i01] * w01 + v[i11] * w11 }
+        @inline(__always) func lerp(_ v: [UInt8]) -> Float {
+            (Float(v[i00]) * w00 + Float(v[i10]) * w10 + Float(v[i01]) * w01 + Float(v[i11]) * w11) / 255
+        }
+        let pxx = lerp(precision.xx), pyy = lerp(precision.yy), pxy = lerp(precision.xy)
         // accumulated trust, to decide whether the reference must fill in
         var trust: Float = 0
-        for f in frames { trust += Float(f.robustness[qi]) / 255 }
+        for f in frames { trust += lerp(f.robustness) }
         var num: (Float, Float, Float) = (0, 0, 0)
         var den: (Float, Float, Float) = (0, 0, 0)
         for (k, f) in frames.enumerated() {
-            var r = Float(f.robustness[qi]) / 255
+            var r = lerp(f.robustness)
             var boost: Float = 1
             if f.isReference && trust < settings.frameThreshold {
                 r = max(r, 0.5)
-                boost = settings.referenceBoost
+                boost = settings.fallbackBoost(trust: trust)
             }
             if r < 0.004 { continue }
             let d = f.flow.displacement(P.x, P.y)
@@ -119,25 +145,35 @@ public enum CPUMerge {
             let fxx = (a * t11 + c * t21) / boost
             let fxy = (a * t12 + c * t22) / boost
             let fyy = (b * t12 + dd * t22) / boost
-            let cx = Int((fx - 0.5).rounded()), cy = Int((fy - 0.5).rounded())
-            for dy in -1...1 {
-                let iy = cy + dy
-                if iy < 0 || iy >= m.height { continue }
-                let ddy = Float(Double(iy) + 0.5 - fy)
-                for dx in -1...1 {
-                    let ix = cx + dx
-                    if ix < 0 || ix >= m.width { continue }
-                    if let def = defects, def.isDefect(ix, iy) { continue }
-                    let ddx = Float(Double(ix) + 0.5 - fx)
-                    let dist2 = max(0, fxx * ddx * ddx + 2 * fxy * ddx * ddy + fyy * ddy * ddy)
-                    let w = r * exp(-0.5 * dist2)
-                    if w < 1e-7 { continue }
-                    let v = m.value(ix, iy) * gain
-                    switch m.cfa.color(ix, iy) {
-                    case 0: num.0 += w * v; den.0 += w
-                    case 1: num.1 += w * v; den.1 += w
-                    default: num.2 += w * v; den.2 += w
+            let rad = boost > 2 ? 2 : 1          // the widened fallback kernel needs a 5×5 neighbourhood
+            // each colour is gathered around where that colour saw this point (lateral CA)
+            for channel in 0..<3 {
+                var px = fx, py = fy
+                if let ca = settings.chromaticAberration, channel != 1 {
+                    let o = ca.offset(channel: channel, x: fx, y: fy)
+                    px += o.0; py += o.1
+                }
+                let cx = Int((px - 0.5).rounded()), cy = Int((py - 0.5).rounded())
+                var n: Float = 0, dsum: Float = 0
+                for dy in -rad...rad {
+                    let iy = cy + dy
+                    if iy < 0 || iy >= m.height { continue }
+                    let ddy = Float(Double(iy) + 0.5 - py)
+                    for dx in -rad...rad {
+                        let ix = cx + dx
+                        if ix < 0 || ix >= m.width || m.cfa.color(ix, iy) != channel { continue }
+                        if let def = defects, def.isDefect(ix, iy) { continue }
+                        let ddx = Float(Double(ix) + 0.5 - px)
+                        let dist2 = max(0, fxx * ddx * ddx + 2 * fxy * ddx * ddy + fyy * ddy * ddy)
+                        let w = r * exp(-0.5 * dist2)
+                        if w < 1e-7 { continue }
+                        n += w * m.value(ix, iy) * gain; dsum += w
                     }
+                }
+                switch channel {
+                case 0: num.0 += n; den.0 += dsum
+                case 1: num.1 += n; den.1 += dsum
+                default: num.2 += n; den.2 += dsum
                 }
             }
         }

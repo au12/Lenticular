@@ -86,6 +86,11 @@ public struct StackSettings: Codable, Sendable, Equatable {
     /// Capture sharpening after the merge: 0 off, 1 natural (undoes what the merge itself blurs),
     /// up to 1.5 for crisper output.
     public var sharpen: Float = 1
+    /// Measure the lens's lateral chromatic aberration (colour fringes that grow towards the
+    /// corners) on the reference and correct it while merging.
+    public var correctChromaticAberration = true
+    /// A measurement to use instead of measuring (testing: a crop's centre isn't the lens's).
+    public var chromaticAberration: LateralCA? = nil
     public init() {}
 }
 
@@ -605,6 +610,20 @@ public final class StackPipeline {
         ms.scale = scale
         // Erasing mode: the reference only fills real holes, or it would bring its passer-by back
         if settings.removeMovingObjects { ms.frameThreshold = 1 }
+        var notes = [String]()
+        if settings.correctChromaticAberration {
+            let measured = settings.chromaticAberration ?? stage("chromatic") { LateralCA.estimate(inputs[ref].mosaic) }
+            if let ca = measured {
+                ms.chromaticAberration = ca
+                let worst = ca.maxShift
+                Diagnostics.event("chromatic", ["red": .double(worst.red), "blue": .double(worst.blue),
+                                                "redScale": .double(ca.red.a), "blueScale": .double(ca.blue.a)])
+                if max(worst.red, worst.blue) >= 0.3 {
+                    notes.append(String(format: "Corrected the lens's colour fringing (lateral chromatic aberration): red up to %.1f px, blue up to %.1f px towards the corners.",
+                                        worst.red, worst.blue))
+                }
+            }
+        }
         report(.merging, 0.66, engine.name)
         var image = try stage("merge") { () -> RGBImage in
             try engine.render(frames: mergeFrames, precision: precision, settings: ms, rect: outRect, defects: defects,
@@ -628,13 +647,14 @@ public final class StackPipeline {
 
         if settings.suppressFalseColor {
             report(.verifying, 0.97, "")
-            stage("falsecolor") { FalseColor.suppress(&image) }
+            stage("falsecolor") { FalseColor.suppress(&image, scale: scale, wb: wb) }
         }
         var sharpening: CaptureSharpen.Parameters? = nil
         if settings.sharpen > 0 {
             let p = CaptureSharpen.Parameters.forMerge(scale: scale, strength: settings.sharpen)
             report(.verifying, 0.98, "")
-            stage("sharpen") { CaptureSharpen.apply(&image, parameters: p, wb: wb, cancelled: { cancel.isCancelled }) }
+            let support = Self.support(mergeFrames, proxyWidth: pw, proxyHeight: ph, scale: scale, outRect: outRect)
+            stage("sharpen") { CaptureSharpen.apply(&image, parameters: p, wb: wb, support: support, cancelled: { cancel.isCancelled }) }
             try check()
             sharpening = p
             Diagnostics.event("sharpen", ["sigma": .double(Double(p.sigma)), "amount": .double(Double(p.amount))])
@@ -649,7 +669,8 @@ public final class StackPipeline {
                 trustMap[x, y] = Float(s)
             }
         }
-        let quality = Self.quality(reports: reports, active: active, advice: advice, scale: scale, rmse: solved.rmse, warnings: warnings)
+        let quality = Self.quality(reports: reports, active: active, advice: advice, scale: scale, rmse: solved.rmse,
+                                   notes: notes, warnings: warnings)
         report(.done, 1, "")
         Diagnostics.event("stack.done", ["score": .int(quality.score), "frames": .int(active.count), "output": .string("\(image.width)x\(image.height)")])
         return StackResult(image: image, scale: scale, outputRect: outRect, referenceIndex: ref, frames: reports, advice: advice,
@@ -969,7 +990,36 @@ public final class StackPipeline {
         return out
     }
 
-    static func quality(reports: [FrameReport], active: [Int], advice: ScaleAdvice, scale: Double, rmse: Double, warnings: [String]) -> QualityReport {
+    /// How much of the burst reached each part of the output: the accumulated trust of all frames
+    /// (in frames), on a grid of 2×2 reference-proxy cells.
+    static func support(_ frames: [MergeFrame], proxyWidth pw: Int, proxyHeight ph: Int, scale: Double, outRect: PixelRect) -> CaptureSharpen.Support {
+        let step = 2
+        let sw = max(1, (pw + step - 1) / step), sh = max(1, (ph + step - 1) / step)
+        var t = Plane(width: sw, height: sh)
+        t.data.withUnsafeMutableBufferPointer { tb in
+            let d = tb.baseAddress!
+            Parallel.bands(sh) { rows in
+                for y in rows {
+                    for x in 0..<sw {
+                        var s: Float = 0, n: Float = 0
+                        for yy in (y * step)..<min(ph, y * step + step) {
+                            for xx in (x * step)..<min(pw, x * step + step) {
+                                let i = yy * pw + xx
+                                for f in frames { s += Float(f.robustness[i]) }
+                                n += 1
+                            }
+                        }
+                        d[y * sw + x] = n > 0 ? s / (255 * n) : 0
+                    }
+                }
+            }
+        }
+        return CaptureSharpen.Support(trust: t, outputPerCell: 2 * scale * Double(step),
+                                      originX: Double(outRect.x), originY: Double(outRect.y))
+    }
+
+    static func quality(reports: [FrameReport], active: [Int], advice: ScaleAdvice, scale: Double, rmse: Double,
+                        notes: [String] = [], warnings: [String]) -> QualityReport {
         var score = 100.0
         var details = [String]()
         let dropped = reports.filter { !$0.kept }
@@ -988,6 +1038,7 @@ public final class StackPipeline {
         if evened > 0.03 {
             details.append(String(format: "Evened out brightness that moved with the camera (lens vignetting) by up to %.0f%%.", evened * 100))
         }
+        details.append(contentsOf: notes)
         details.append(contentsOf: advice.notes)
         details.append(contentsOf: warnings)
         let s = Int(max(5, min(100, score)).rounded())

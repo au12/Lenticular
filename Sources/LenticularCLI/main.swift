@@ -6,7 +6,7 @@ import LenticularDebug
 import LenticularKit
 #endif
 
-let version = "1.1.0"
+let version = "1.2.0"
 
 func eprint(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
@@ -120,6 +120,7 @@ func runStack(_ args: [String]) throws {
     var report: String? = nil
     var cropRect: PixelRect? = nil
     var compare: String? = nil
+    var preview: String? = nil
     var compareCenters = [(0.5, 0.5)]
     var compareSharpen: Float = 1
     var i = 0
@@ -159,6 +160,7 @@ func runStack(_ args: [String]) throws {
             guard v.count == 4 else { throw CLIError(description: "--crop X,Y,W,H") }
             cropRect = PixelRect(x: v[0] & ~1, y: v[1] & ~1, width: v[2] & ~1, height: v[3] & ~1)
         case "--compare": compare = try next()
+        case "--preview": preview = try next()
         case "--compare-center":
             compareCenters = try next().split(separator: ";").compactMap { pair -> (Double, Double)? in
                 let v = pair.split(separator: ",").compactMap { Double($0) }
@@ -169,6 +171,7 @@ func runStack(_ args: [String]) throws {
         case "--deadband": settings.flowDeadband = Float(try next()) ?? settings.flowDeadband
         case "--sharpen": settings.sharpen = Float(try next()) ?? 0
         case "--no-false-color": settings.suppressFalseColor = false
+        case "--no-ca": settings.correctChromaticAberration = false
         case "--kernel":
             let v = try next().split(separator: ",").compactMap { Float($0) }
             guard v.count == 6 else { throw CLIError(description: "--kernel sigma,kDenoise,dTh,dTr,stretch,shrink") }
@@ -185,6 +188,14 @@ func runStack(_ args: [String]) throws {
     let t0 = Date()
     var inputs = try decodeAll(urls)
     if let c = cropRect {
+        // the lens's colour fringing is measured on a whole frame: a crop's centre isn't the lens's
+        if settings.correctChromaticAberration {
+            let full = inputs.first { $0.info.fileName == referenceName } ?? inputs[inputs.count / 2]
+            if var ca = LateralCA.estimate(full.mosaic) {
+                ca.cx -= Double(c.x); ca.cy -= Double(c.y)
+                settings.chromaticAberration = ca
+            }
+        }
         inputs = inputs.map { inp in
             var m = Mosaic(width: c.width, height: c.height, cfa: inp.mosaic.cfa)
             for y in 0..<c.height {
@@ -218,6 +229,22 @@ func runStack(_ args: [String]) throws {
     for d in result.quality.details { eprint("  · \(d)") }
     for f in result.frames where !f.kept { eprint("  ✗ \(f.name): \(f.reason ?? "dropped")") }
 
+    if let path = preview {
+        // the whole result, tone mapped like the app's preview (testing)
+        let img = result.image
+        let ex = ToneMap.autoExposure(img, wb: result.color.whiteBalance)
+        let px = ToneMap.render8(img, color: result.color, exposure: ex)
+        var ppm = Data("P6\n\(img.width) \(img.height)\n255\n".utf8)
+        ppm.append(contentsOf: px)
+        try ppm.write(to: URL(fileURLWithPath: path))
+        // and the reference frame alone (bilinear demosaic), same rect and exposure
+        let single = Demosaic.render(inputs[result.referenceIndex].mosaic, scale: result.scale, rect: result.outputRect)
+        var sppm = Data("P6\n\(img.width) \(img.height)\n255\n".utf8)
+        sppm.append(contentsOf: ToneMap.render8(single, color: result.color, exposure: ex))
+        let spath = path.hasSuffix(".ppm") ? String(path.dropLast(4)) + ".single.ppm" : path + ".single.ppm"
+        try sppm.write(to: URL(fileURLWithPath: spath))
+        eprint("preview → \(path), \(spath) (output rect \(result.outputRect.x),\(result.outputRect.y))")
+    }
     for (ci, center) in compareCenters.enumerated() {
         guard let base = compare else { break }
         let cmp = compareCenters.count == 1 ? base : base.replacingOccurrences(of: ".ppm", with: "_\(ci).ppm")
@@ -320,6 +347,7 @@ func runSynthetic(_ args: [String]) throws {
     var sharpen: Float = 1
     var noDense = false
     var deadbandOverride: Float? = nil
+    var noCA = false, noFalseColor = false
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -339,6 +367,8 @@ func runSynthetic(_ args: [String]) throws {
         case "--sharpen": i += 1; sharpen = Float(args[i]) ?? 1
         case "--no-dense": noDense = true
         case "--deadband": i += 1; deadbandOverride = Float(args[i])
+        case "--no-ca": noCA = true
+        case "--no-false-color": noFalseColor = true
         default: throw CLIError(description: "unknown option \(args[i])")
         }
         i += 1
@@ -356,6 +386,8 @@ func runSynthetic(_ args: [String]) throws {
     settings.sharpen = sharpen
     settings.denseAlignment = !noDense
     if let d = deadbandOverride { settings.flowDeadband = d }
+    settings.correctChromaticAberration = !noCA
+    settings.suppressFalseColor = !noFalseColor
     let progress = ProgressPrinter()
     let t = Date()
     let result = try StackPipeline().run(inputs, settings: settings) { progress.update($0) }
@@ -403,6 +435,9 @@ func runSimulate(_ args: [String]) throws {
     var dump: String? = nil
     var settings = StackSettings()
     settings.scale = 2
+    // the simulated camera's colours all see the same spot: there is no lens fringing to correct
+    // (whatever fringing the scene carries is part of the truth)
+    settings.correctChromaticAberration = false
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -573,6 +608,18 @@ do {
     case "synthetic": try runSynthetic(Array(argv.dropFirst()))
     case "gpu": try runGPU()
     case "simulate": try runSimulate(Array(argv.dropFirst()))
+    case "ca":
+        for u in collectFiles(Array(argv.dropFirst())) {
+            let d = try RawDecoder.decode(u)
+            let t = Date()
+            if let ca = LateralCA.estimate(d.mosaic) {
+                let w = ca.maxShift
+                print(String(format: "%@: red %.2f px, blue %.2f px at worst  (red a=%.2e b=%.2e t=%.2f,%.2f · blue a=%.2e b=%.2e t=%.2f,%.2f) %.1fs",
+                             u.lastPathComponent, w.red, w.blue, ca.red.a, ca.red.b, ca.red.tx, ca.red.ty, ca.blue.a, ca.blue.b, ca.blue.tx, ca.blue.ty, Date().timeIntervalSince(t)))
+            } else {
+                print("\(u.lastPathComponent): no measurable lateral chromatic aberration")
+            }
+        }
     case "version", "--version", "-v": print("Lenticular \(version) (FlashRaw \(RawDecoder.version))")
     default: print(usage)
     }

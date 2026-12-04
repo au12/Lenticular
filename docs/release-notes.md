@@ -1,12 +1,11 @@
-**Lenticular 1.1** — sharper merges, smarter bursts.
+**Lenticular 1.2** — cleaner detail: no ladders, fringes or halos.
 
 ### What's new
-- **Per-pixel alignment.** After the tile flow, a patch-wise inverse search lines up every textured patch to within a few hundredths of a pixel, with guards against aliases, flat areas and things that move on their own. On a real handheld burst with parallax and a large shake it cut the misalignment on the subject 3–6×, so all ten frames counted instead of four.
-- **Moving vignetting evened out.** RAW files keep the lens's dark corners; when your hand moves the camera they move too, and the same spot can be 10–20% darker in one frame than another. Each frame now gets a smooth brightness correction, so good pixels are no longer rejected as "motion".
-- **Capture sharpening** (Off / Natural / Crisp, Natural by default): a Richardson-Lucy deconvolution calibrated on simulated bursts undoes the softness the merge itself adds. The merge has the signal-to-noise for it; flat areas stay smooth.
-- **Actual-pixel comparison.** 100% and 200% buttons put the single frame and the merge side by side at full resolution; drag to move around. The single frame gets the same sharpening, so the comparison is like for like.
-- **Bursts that stay together.** Files are grouped by camera, lens, settings and scene (a thumbnail fingerprint), so a pause to re-brace no longer splits a series. Select several bursts and **Merge** them (⇧⌘M), or right-click a frame to **Split** a burst there.
-- `lenticular info` explains why each burst ends; diagnostics record the grouping decisions, per-frame brightness corrections and sharpening.
+- **Thin lines stay clean.** The colour clean-up after the merge used a plain median of the colour differences, which let a thin line take the colour of whatever surrounded it, in spots along its length: a pale spine over green came out with ladders and green speckles, and sharpening made them worse. It now only consults neighbours of similar brightness and keeps luminance exactly as merged. This was most of the "crunchy" look on spines, hairs, twigs and grass.
+- **Lens colour fringes corrected.** Lateral chromatic aberration (red and blue imaged a little larger or smaller than green, growing towards the corners) is measured on the burst and corrected while the raw samples are gathered, before anything is interpolated, so it is removed rather than smeared. On the test lens that was up to 1 px of red and 1.7 px of blue at the corners. The quality notes say how much was corrected.
+- **Sharpening without halos.** Natural and Crisp now hold the result within a hair of the local range of the original (less below than above, since dark rims are what the eye catches), give strong edges less and fine texture the full amount, damp ringing with a total-variation term, and ease off where the merge had few frames to work with. On simulated bursts both settings now land closer to the true scene than 1.1's (Natural +0.7 dB at 2×, +1.7 dB at 1.5×).
+- **Smoother where few frames agree.** Where most of the burst is rejected (motion, parallax), the reference frame's kernel now widens gradually as trust drops instead of in one step, which takes out the colour speckles and jagged edges such spots used to get.
+- Kernel shape and trust are read smoothly between grid cells instead of in 2-pixel steps.
 
 Lenticular is handheld multi-frame super-resolution for RAW bursts, on Apple silicon.
 

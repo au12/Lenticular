@@ -181,7 +181,7 @@ struct OptionsCard: View {
                     }
                     .pickerStyle(.segmented).labelsHidden()
                     Text(prefs.sharpen == .off ? "The merge is left as it comes out: clean, but softer than the detail it holds. Fine if you sharpen in your raw editor." :
-                         "Undoes the softness the merge itself adds, so the recovered detail shows. Flat areas stay smooth.")
+                         "Undoes the softness the merge itself adds, so the recovered detail shows, without halos. Flat areas stay smooth.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 6) {
