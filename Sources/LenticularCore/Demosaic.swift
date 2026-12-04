@@ -1,0 +1,61 @@
+import Foundation
+
+/// Simple per-channel bilinear interpolation straight from the mosaic, at any position. Used for
+/// the "before" side of comparisons and for previews, never for the merge itself.
+public enum Demosaic {
+    @inline(__always)
+    static func channel(_ m: Mosaic, ox: Int, oy: Int, _ X: Double, _ Y: Double) -> Float {
+        let u = (X - 0.5 - Double(ox)) / 2, v = (Y - 0.5 - Double(oy)) / 2
+        let i0 = Int(floor(u)), j0 = Int(floor(v))
+        let au = Float(u - Double(i0)), av = Float(v - Double(j0))
+        let maxI = (m.width - 1 - ox) / 2, maxJ = (m.height - 1 - oy) / 2
+        func s(_ i: Int, _ j: Int) -> Float {
+            let ci = min(max(i, 0), maxI), cj = min(max(j, 0), maxJ)
+            return Float(m.data[(2 * cj + oy) * m.width + 2 * ci + ox])
+        }
+        return (s(i0, j0) * (1 - au) + s(i0 + 1, j0) * au) * (1 - av) + (s(i0, j0 + 1) * (1 - au) + s(i0 + 1, j0 + 1) * au) * av
+    }
+
+    /// Camera RGB at raw coordinates (pixel centres at +0.5).
+    public static func sample(_ m: Mosaic, _ X: Double, _ Y: Double) -> (Float, Float, Float) {
+        let q = m.cfa.quadIndices
+        let r = channel(m, ox: q.r & 1, oy: q.r >> 1, X, Y)
+        let b = channel(m, ox: q.b & 1, oy: q.b >> 1, X, Y)
+        let g = 0.5 * (channel(m, ox: q.g1 & 1, oy: q.g1 >> 1, X, Y) + channel(m, ox: q.g2 & 1, oy: q.g2 >> 1, X, Y))
+        return (r, g, b)
+    }
+
+    /// `rect` of an image at `scale`× the mosaic (output pixel o covers raw (o + 0.5) / scale).
+    public static func render(_ m: Mosaic, scale: Double, rect: PixelRect) -> RGBImage {
+        var out = RGBImage(width: rect.width, height: rect.height)
+        out.data.withUnsafeMutableBufferPointer { ob in
+            let o = ob.baseAddress!
+            Parallel.bands(rect.height) { rows in
+                for y in rows {
+                    let Y = (Double(y + rect.y) + 0.5) / scale
+                    for x in 0..<rect.width {
+                        let X = (Double(x + rect.x) + 0.5) / scale
+                        let (r, g, b) = sample(m, X, Y)
+                        let i = (y * rect.width + x) * 3
+                        o[i] = r; o[i + 1] = g; o[i + 2] = b
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The whole mosaic at `longSide` pixels on its longer edge.
+    public static func preview(_ m: Mosaic, longSide: Int) -> RGBImage {
+        let s = Double(longSide) / Double(max(m.width, m.height))
+        return render(m, scale: s, rect: PixelRect(x: 0, y: 0, width: max(1, Int(Double(m.width) * s)), height: max(1, Int(Double(m.height) * s))))
+    }
+}
+
+extension RGBImage {
+    /// Resampled to fit `longSide` (box filter when shrinking).
+    public func fitted(longSide: Int) -> RGBImage {
+        let f = max(1, Int(ceil(Double(max(width, height)) / Double(max(1, longSide)))))
+        return f > 1 ? downsampled(by: f) : self
+    }
+}

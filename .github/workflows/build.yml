@@ -1,0 +1,176 @@
+name: Build & test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15          # Apple silicon
+    env:
+      BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          V="$(cat VERSION)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "Lenticular $V (build $BUILD)"
+          sw_vers; xcodebuild -version; swift --version; cargo --version
+
+      - name: Cache FlashRaw
+        uses: actions/cache@v4
+        with:
+          path: Vendor/FlashRaw
+          key: flashraw-${{ hashFiles('scripts/build_flashraw.sh') }}-arm64-v1
+
+      - name: Build FlashRaw (Rust)
+        run: scripts/build_flashraw.sh
+
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee out-test.log | tail -n 80
+      - name: Report test failures
+        if: failure()
+        run: grep -E "error:|failed|XCTAssert" out-test.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done || true
+
+      - name: Build Lenticular.app
+        run: |
+          set -o pipefail
+          COMMIT="${GITHUB_SHA::7}" ./build.sh 2>&1 | tee out-build.log
+          lipo -archs build/Lenticular.app/Contents/MacOS/Lenticular
+          lipo build/Lenticular.app/Contents/MacOS/Lenticular -verify_arch arm64
+      - name: Report compile errors
+        if: failure()
+        run: grep -E "error:" out-build.log | sort -u | head -45 | while IFS= read -r l; do echo "::error::$l"; done || true
+
+      - name: Command-line smoke test (synthetic burst, every writer)
+        run: |
+          CLI=build/Lenticular.app/Contents/Helpers/lenticular
+          $CLI version
+          $CLI synthetic --frames 12 --width 900 -o out/synthetic
+          ls -la out/synthetic
+
+      - name: GPU merge self-test (Metal vs CPU)
+        run: |
+          set -o pipefail
+          build/Lenticular.app/Contents/Helpers/lenticular gpu 2>&1 | tee out-gpu.log
+      - name: Report GPU problems
+        if: failure()
+        run: tail -n 40 out-gpu.log | while IFS= read -r l; do echo "::error::$l"; done || true
+
+      - name: Build installer package
+        run: scripts/make_pkg.sh
+
+      - name: Install the package like a user would
+        run: |
+          sudo installer -pkg dist/Lenticular.pkg -target /
+          sleep 3; pkill -x Lenticular || true          # the installer opens the app when it finishes
+          test -x /Applications/Lenticular.app/Contents/MacOS/Lenticular
+          /usr/local/bin/lenticular version
+          pkgutil --pkgs | grep au12
+          defaults read /Applications/Lenticular.app/Contents/Info.plist CFBundleShortVersionString
+
+      - name: Screenshots and animation
+        continue-on-error: true
+        run: |
+          mkdir -p out/screenshots
+          shoot() {
+            name="$1"; shift
+            rm -f /tmp/lenticular-window-id
+            open -n /Applications/Lenticular.app --args --demo "$@"
+            for _ in $(seq 1 120); do [ -s /tmp/lenticular-window-id ] && break; sleep 0.5; done
+            sleep 1.5
+            [ -s /tmp/lenticular-window-id ] && screencapture -x -o -l "$(cat /tmp/lenticular-window-id)" "out/screenshots/$name.png"
+            pkill -x Lenticular; sleep 2
+          }
+          shoot welcome welcome
+          shoot burst burst
+          shoot processing processing
+          shoot result result
+          shoot settings settings
+          /Applications/Lenticular.app/Contents/MacOS/Lenticular --render-animation "$PWD/out/animation" || true
+          ls out/animation | wc -l
+          python3 -m venv .venv && . .venv/bin/activate && pip install -q pillow
+          python3 scripts/make_gif.py out/animation out/screenshots/how-it-works.gif || true
+          open dist/Lenticular.pkg
+          sleep 8
+          id=$(swift scripts/window_id.swift Installer) && screencapture -x -o -l "$id" out/screenshots/installer.png
+          pkill -x Installer || true
+          ls -la out/screenshots
+
+      - name: Commit screenshots to docs/
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ -f docs/screenshots/result.png && "$MESSAGE" != *"[screenshots]"* ]]; then
+            echo "Screenshots exist; add [screenshots] to a commit message to refresh them."; exit 0
+          fi
+          ls out/screenshots/*.png >/dev/null 2>&1 || { echo "no screenshots"; exit 0; }
+          git checkout -- Sources/ 2>/dev/null || true
+          mkdir -p docs/screenshots
+          cp out/screenshots/*.png docs/screenshots/
+          cp out/screenshots/*.gif docs/screenshots/ 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots
+          if ! git diff --cached --quiet; then
+            git commit -m "Update screenshots [skip ci]"
+            git pull --rebase origin main && git push origin HEAD:main
+          fi
+
+      - name: Diagnostics bundle from the demo runs
+        continue-on-error: true
+        run: |
+          mkdir -p out/diagnostics
+          cp -R ~/Library/Application\ Support/Lenticular/Debug out/diagnostics/ 2>/dev/null || true
+          ls -la out/diagnostics/Debug 2>/dev/null || true
+
+      - name: Package
+        run: |
+          mkdir -p dist/Lenticular
+          ditto build/Lenticular.app dist/Lenticular/Lenticular.app
+          (cd dist && ditto -c -k --keepParent Lenticular Lenticular.zip)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lenticular
+          path: |
+            dist/Lenticular.pkg
+            dist/Lenticular.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-output
+          path: |
+            out/
+            out-*.log
+
+      - name: Publish rolling "latest" release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest dist/Lenticular.pkg dist/Lenticular.zip --prerelease --title "Lenticular $VERSION (build $BUILD)" \
+            --notes "Latest build from ${GITHUB_SHA::7}. Download **Lenticular.pkg** and open it." --target "$GITHUB_SHA"
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/Lenticular.pkg dist/Lenticular.zip --title "Lenticular $VERSION" \
+            --notes-file docs/release-notes.md --verify-tag || gh release upload "$GITHUB_REF_NAME" dist/Lenticular.pkg dist/Lenticular.zip --clobber

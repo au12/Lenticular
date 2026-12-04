@@ -1,0 +1,7 @@
+#!/bin/bash
+# Runs as root after Lenticular.app is in /Applications.
+APP="/Applications/Lenticular.app"
+/bin/mkdir -p /usr/local/bin
+/bin/ln -sf "$APP/Contents/Helpers/lenticular" /usr/local/bin/lenticular
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
+exit 0

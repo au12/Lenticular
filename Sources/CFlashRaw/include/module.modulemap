@@ -1,0 +1,4 @@
+module CFlashRaw [system] {
+    header "flashraw.h"
+    export *
+}

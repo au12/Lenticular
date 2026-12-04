@@ -1,0 +1,340 @@
+import Foundation
+import Metal
+import LenticularCore
+
+/// The merge on the GPU. Mirrors `CPUMerge.mergePixel` operation for operation (the CPU engine is
+/// the reference; a self-test compares them on first use and falls back to the CPU if they differ).
+public final class MetalMergeEngine: MergeEngine {
+    public let device: MTLDevice
+    let queue: MTLCommandQueue
+    let pipeline: MTLComputePipelineState
+    public var name: String { "GPU (\(device.name))" }
+
+    // buffers kept between calls of one stack run (main render, then verify's patches)
+    private var mosaicBuffer: MTLBuffer?
+    private var mosaicKey: [Int] = []
+
+    public init?() {
+        guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
+        do {
+            let options = MTLCompileOptions()
+            options.fastMathEnabled = false            // keep exp() and divisions faithful to the CPU reference
+            let lib = try d.makeLibrary(source: MetalMergeEngine.source, options: options)
+            guard let fn = lib.makeFunction(name: "lenticularMerge") else { return nil }
+            pipeline = try d.makeComputePipelineState(function: fn)
+        } catch {
+            Diagnostics.log(.error, "Metal merge kernel failed to build: \(error)")
+            return nil
+        }
+        device = d
+        queue = q
+    }
+
+    public func finish() {
+        mosaicBuffer = nil
+        mosaicKey = []
+    }
+
+    enum GPUError: Error { case buffer(String), commandBuffer(String), unsupported(String) }
+
+    /// Identifies the frames' pixel data cheaply, so verify's re-renders reuse the uploaded mosaics.
+    private func key(_ frames: [MergeFrame]) -> [Int] {
+        var k = [frames.count]
+        for f in frames {
+            let m = f.mosaic
+            k += [m.width, m.height, m.data.count]
+            let n = m.data.count
+            for j in 0..<8 { k.append(Int(Float(m.data[(n / 9) * (j + 1)]) * 1_000_000)) }
+        }
+        return k
+    }
+
+    public func render(frames: [MergeFrame], precision: PrecisionMap, settings: MergeSettings, rect: PixelRect,
+                       defects: DefectMap?, progress: @escaping (Double) -> Void, cancelled: @escaping () -> Bool) throws -> RGBImage {
+        try renderPatches(frames: frames, precision: precision, settings: settings, rects: [rect], defects: defects,
+                          progress: progress, cancelled: cancelled)[0]
+    }
+
+    public func renderPatches(frames: [MergeFrame], precision: PrecisionMap, settings: MergeSettings, rects: [PixelRect],
+                              defects: DefectMap?, progress: @escaping (Double) -> Void,
+                              cancelled: @escaping () -> Bool) throws -> [RGBImage] {
+        guard let refIndex = frames.firstIndex(where: { $0.isReference }) else { return rects.map { RGBImage(width: $0.width, height: $0.height) } }
+        let ref = frames[refIndex].mosaic
+        let mw = ref.width, mh = ref.height, pw = ref.proxyWidth, ph = ref.proxyHeight
+        let flow0 = frames[refIndex].flow
+        for f in frames where f.mosaic.width != mw || f.mosaic.height != mh || f.flow.gridWidth != flow0.gridWidth
+            || f.flow.gridHeight != flow0.gridHeight || f.flow.tileSize != flow0.tileSize || f.robustness.count != pw * ph {
+            throw GPUError.unsupported("frames differ in size")
+        }
+
+        // mosaics: one buffer of halves, uploaded once per run
+        let k = key(frames)
+        if mosaicBuffer == nil || k != mosaicKey {
+            mosaicBuffer = nil
+            let bytes = frames.count * mw * mh * 2
+            guard bytes <= device.maxBufferLength, let buf = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                throw GPUError.buffer("mosaics (\(bytes / 1_048_576) MB)")
+            }
+            let dst = buf.contents()
+            for (i, f) in frames.enumerated() {
+                f.mosaic.data.withUnsafeBytes { src in
+                    (dst + i * mw * mh * 2).copyMemory(from: src.baseAddress!, byteCount: mw * mh * 2)
+                }
+            }
+            mosaicBuffer = buf
+            mosaicKey = k
+        }
+        guard let mosaics = mosaicBuffer else { throw GPUError.buffer("mosaics") }
+
+        // trust maps, flows, frame records, precision, defects
+        var robust = [UInt8]()
+        robust.reserveCapacity(frames.count * pw * ph)
+        for f in frames { robust += f.robustness }
+        var flows = [Float]()
+        flows.reserveCapacity(frames.count * flow0.dx.count * 2)
+        for f in frames { for i in 0..<f.flow.dx.count { flows.append(f.flow.dx[i]); flows.append(f.flow.dy[i]) } }
+        var records = [UInt32]()
+        for (i, f) in frames.enumerated() {
+            let t = f.precisionTransform(proxyWidth: pw, proxyHeight: ph)
+            for v in f.H.m { records.append(Float(v).bitPattern) }
+            for v in [t.0, t.1, t.2, t.3] { records.append(v.bitPattern) }
+            records.append(f.gain.bitPattern)
+            records.append(f.isReference ? 1 : 0)
+            records.append(UInt32(i * mw * mh))
+            records.append(UInt32(i * pw * ph))
+            records.append(UInt32(i * flow0.dx.count))
+            records.append(0); records.append(0)
+        }
+        let prec = precision.xx + precision.yy + precision.xy
+        var defectWords: [UInt32] = [0]
+        if let d = defects, d.count > 0 {
+            defectWords = d.bits.flatMap { [UInt32(truncatingIfNeeded: $0), UInt32(truncatingIfNeeded: $0 >> 32)] }
+        }
+        func buffer<T>(_ a: [T], _ what: String) throws -> MTLBuffer {
+            let len = max(16, a.count * MemoryLayout<T>.stride)
+            guard len <= device.maxBufferLength else { throw GPUError.buffer(what) }
+            let b = a.withUnsafeBytes { raw -> MTLBuffer? in
+                raw.count > 0 ? device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+                              : device.makeBuffer(length: 16, options: .storageModeShared)
+            }
+            guard let buf = b else { throw GPUError.buffer(what) }
+            return buf
+        }
+        let robustBuf = try buffer(robust, "trust")
+        let flowBuf = try buffer(flows, "flow")
+        let frameBuf = try buffer(records, "frames")
+        let precBuf = try buffer(prec, "precision")
+        let defectBuf = try buffer(defectWords, "defects")
+        let cfa = ref.cfa.colors.map { UInt32($0) }
+
+        // render each rect in tiles (short command buffers keep the display responsive)
+        let tileSize = 1024
+        var results = [RGBImage]()
+        let totalPixels = max(1, rects.reduce(0) { $0 + $1.width * $1.height })
+        var donePixels = 0
+        let outBytes = tileSize * tileSize * 3 * 4
+        guard let outBuf = device.makeBuffer(length: outBytes, options: .storageModeShared) else { throw GPUError.buffer("output") }
+        for rect in rects {
+            var image = RGBImage(width: rect.width, height: rect.height)
+            var ty = 0
+            while ty < rect.height {
+                var tx = 0
+                while tx < rect.width {
+                    if cancelled() { throw StackError.cancelled }
+                    let w = min(tileSize, rect.width - tx), h = min(tileSize, rect.height - ty)
+                    let params: [UInt32] = [
+                        UInt32(frames.count), UInt32(mw), UInt32(mh), UInt32(pw), UInt32(ph),
+                        UInt32(flow0.gridWidth), UInt32(flow0.gridHeight), UInt32(flow0.tileSize),
+                        UInt32(rect.x + tx), UInt32(rect.y + ty), UInt32(w), UInt32(h),
+                        Float(settings.scale).bitPattern, settings.frameThreshold.bitPattern, settings.referenceBoost.bitPattern,
+                        defects.map { $0.count > 0 ? 1 : 0 } ?? 0,
+                        cfa[0], cfa[1], cfa[2], cfa[3],
+                    ]
+                    guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+                        throw GPUError.commandBuffer("could not create a command buffer")
+                    }
+                    enc.setComputePipelineState(pipeline)
+                    enc.setBuffer(mosaics, offset: 0, index: 0)
+                    enc.setBuffer(robustBuf, offset: 0, index: 1)
+                    enc.setBuffer(flowBuf, offset: 0, index: 2)
+                    enc.setBuffer(frameBuf, offset: 0, index: 3)
+                    enc.setBuffer(precBuf, offset: 0, index: 4)
+                    enc.setBuffer(defectBuf, offset: 0, index: 5)
+                    params.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 6) }
+                    enc.setBuffer(outBuf, offset: 0, index: 7)
+                    let tg = MTLSize(width: 16, height: 16, depth: 1)
+                    enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: tg)
+                    enc.endEncoding()
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    if let e = cb.error { throw GPUError.commandBuffer(e.localizedDescription) }
+                    let src = outBuf.contents().bindMemory(to: Float.self, capacity: w * h * 3)
+                    image.data.withUnsafeMutableBufferPointer { dst in
+                        for y in 0..<h {
+                            (dst.baseAddress! + ((ty + y) * rect.width + tx) * 3).update(from: src + y * w * 3, count: w * 3)
+                        }
+                    }
+                    donePixels += w * h
+                    progress(Double(donePixels) / Double(totalPixels))
+                    tx += tileSize
+                }
+                ty += tileSize
+            }
+            results.append(image)
+        }
+        return results
+    }
+
+    // MARK: self-test
+
+    /// Renders a small synthetic burst with both engines and compares them.
+    public func selfTest() -> (passed: Bool, maxError: Float, detail: String) {
+        var spec = Synthetic.Spec()
+        spec.width = 192; spec.height = 128; spec.frames = 5
+        let burst = Synthetic.makeBurst(spec)
+        let pw = burst.mosaics[0].proxyWidth, ph = burst.mosaics[0].proxyHeight
+        var frames = [MergeFrame]()
+        for (k, m) in burst.mosaics.enumerated() {
+            var flow = FlowField.zero(proxyWidth: pw, proxyHeight: ph)
+            for i in 0..<flow.dx.count { flow.dx[i] = Float(i % 3) * 0.05; flow.dy[i] = -Float(i % 5) * 0.03 }
+            var rob = [UInt8](repeating: 255, count: pw * ph)
+            for i in stride(from: 0, to: rob.count, by: 7) { rob[i] = UInt8((i * 37) % 256) }
+            frames.append(MergeFrame(mosaic: m, H: Mat3.scale(0.5, 0.5) * burst.truth[k] * Mat3.scale(2, 2),
+                                     flow: k == 0 ? FlowField.zero(proxyWidth: pw, proxyHeight: ph) : flow,
+                                     gain: k == 2 ? 1.05 : 1, robustness: rob, isReference: k == 0))
+        }
+        let precision = PrecisionMap(reference: burst.mosaics[0], parameters: .forSNR(16), noiseSigma: burst.mosaics[0].sqrtNoiseSigma())
+        var settings = MergeSettings()
+        settings.scale = 2
+        let rect = PixelRect(x: 40, y: 30, width: 200, height: 150)
+        var defects = DefectMap(width: spec.width, height: spec.height)
+        defects.set(100, 60); defects.set(101, 61)
+        let cpu = CPUMerge.render(frames: frames, precision: precision, settings: settings, rect: rect, defects: defects)
+        let gpu: RGBImage
+        do {
+            gpu = try render(frames: frames, precision: precision, settings: settings, rect: rect, defects: defects,
+                             progress: { _ in }, cancelled: { false })
+        } catch {
+            finish()
+            return (false, .infinity, "GPU render failed: \(error)")
+        }
+        finish()
+        var maxErr: Float = 0, sum: Float = 0
+        for i in 0..<cpu.data.count {
+            let e = abs(cpu.data[i] - gpu.data[i])
+            maxErr = max(maxErr, e.isNaN ? .infinity : e)
+            sum += e
+        }
+        let mean = sum / Float(cpu.data.count)
+        let ok = maxErr < 5e-3 && mean < 2e-4
+        return (ok, maxErr, String(format: "max %.2e, mean %.2e", maxErr, mean))
+    }
+
+    // MARK: kernel
+
+    static let source = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Params {
+        uint frameCount, mosaicWidth, mosaicHeight, proxyWidth, proxyHeight;
+        uint flowGridWidth, flowGridHeight, flowTile;
+        uint rectX, rectY, rectWidth, rectHeight;
+        float scale, frameThreshold, referenceBoost;
+        uint hasDefects;
+        uint cfa0, cfa1, cfa2, cfa3;
+    };
+
+    struct FrameGPU {
+        float h[9];
+        float pt[4];
+        float gain;
+        uint isRef;
+        uint mosaicOffset;
+        uint robustOffset;
+        uint flowOffset;
+        uint pad0;
+        uint pad1;
+    };
+
+    static float2 flowAt(device const float2* fl, constant Params& p, float2 P) {
+        float gx = P.x / float(p.flowTile) - 0.5f, gy = P.y / float(p.flowTile) - 0.5f;
+        float cx = clamp(gx, 0.0f, float(p.flowGridWidth - 1)), cy = clamp(gy, 0.0f, float(p.flowGridHeight - 1));
+        int x0 = int(cx), y0 = int(cy);
+        int x1 = min(x0 + 1, int(p.flowGridWidth) - 1), y1 = min(y0 + 1, int(p.flowGridHeight) - 1);
+        float ax = cx - float(x0), ay = cy - float(y0);
+        uint gw = p.flowGridWidth;
+        float2 v00 = fl[uint(y0) * gw + uint(x0)], v10 = fl[uint(y0) * gw + uint(x1)];
+        float2 v01 = fl[uint(y1) * gw + uint(x0)], v11 = fl[uint(y1) * gw + uint(x1)];
+        return (v00 * (1.0f - ax) + v10 * ax) * (1.0f - ay) + (v01 * (1.0f - ax) + v11 * ax) * ay;
+    }
+
+    kernel void lenticularMerge(device const half* mosaics [[buffer(0)]],
+                                device const uchar* robust [[buffer(1)]],
+                                device const float2* flows [[buffer(2)]],
+                                device const FrameGPU* frames [[buffer(3)]],
+                                device const float* precision [[buffer(4)]],
+                                device const uint* defects [[buffer(5)]],
+                                constant Params& p [[buffer(6)]],
+                                device float* out [[buffer(7)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= p.rectWidth || gid.y >= p.rectHeight) return;
+        float X = (float(gid.x + p.rectX) + 0.5f) / p.scale;
+        float Y = (float(gid.y + p.rectY) + 0.5f) / p.scale;
+        float2 P = float2(X * 0.5f, Y * 0.5f);
+        int qx = clamp(int(P.x), 0, int(p.proxyWidth) - 1), qy = clamp(int(P.y), 0, int(p.proxyHeight) - 1);
+        uint qi = uint(qy) * p.proxyWidth + uint(qx);
+        uint plane = p.proxyWidth * p.proxyHeight;
+        float pxx = precision[qi], pyy = precision[plane + qi], pxy = precision[2 * plane + qi];
+        uint cfa[4] = { p.cfa0, p.cfa1, p.cfa2, p.cfa3 };
+        float trust = 0.0f;
+        for (uint k = 0; k < p.frameCount; k++) trust += float(robust[frames[k].robustOffset + qi]) / 255.0f;
+        float3 num = float3(0.0f), den = float3(0.0f);
+        for (uint k = 0; k < p.frameCount; k++) {
+            device const FrameGPU& f = frames[k];
+            float r = float(robust[f.robustOffset + qi]) / 255.0f;
+            float boost = 1.0f;
+            if (f.isRef != 0 && trust < p.frameThreshold) { r = max(r, 0.5f); boost = p.referenceBoost; }
+            if (r < 0.004f) continue;
+            float2 d = flowAt(flows + f.flowOffset, p, P);
+            float ax = P.x + d.x, ay = P.y + d.y;
+            float w = f.h[6] * ax + f.h[7] * ay + f.h[8];
+            float qxf = (f.h[0] * ax + f.h[1] * ay + f.h[2]) / w;
+            float qyf = (f.h[3] * ax + f.h[4] * ay + f.h[5]) / w;
+            float fx = 2.0f * qxf, fy = 2.0f * qyf;
+            if (fx < 0.0f || fy < 0.0f || fx >= float(p.mosaicWidth) || fy >= float(p.mosaicHeight)) continue;
+            float a = f.pt[0], b = f.pt[1], c = f.pt[2], dd = f.pt[3];
+            float t11 = pxx * a + pxy * c, t12 = pxx * b + pxy * dd;
+            float t21 = pxy * a + pyy * c, t22 = pxy * b + pyy * dd;
+            float fxx = (a * t11 + c * t21) / boost;
+            float fxy = (a * t12 + c * t22) / boost;
+            float fyy = (b * t12 + dd * t22) / boost;
+            int cx = int(round(fx - 0.5f)), cy = int(round(fy - 0.5f));
+            for (int oy = -1; oy <= 1; oy++) {
+                int iy = cy + oy;
+                if (iy < 0 || iy >= int(p.mosaicHeight)) continue;
+                float ddy = float(iy) + 0.5f - fy;
+                for (int ox = -1; ox <= 1; ox++) {
+                    int ix = cx + ox;
+                    if (ix < 0 || ix >= int(p.mosaicWidth)) continue;
+                    uint pix = uint(iy) * p.mosaicWidth + uint(ix);
+                    if (p.hasDefects != 0 && (defects[pix >> 5] & (1u << (pix & 31u))) != 0) continue;
+                    float ddx = float(ix) + 0.5f - fx;
+                    float dist2 = max(0.0f, fxx * ddx * ddx + 2.0f * fxy * ddx * ddy + fyy * ddy * ddy);
+                    float wt = r * exp(-0.5f * dist2);
+                    if (wt < 1e-7f) continue;
+                    float v = float(mosaics[f.mosaicOffset + pix]) * f.gain;
+                    uint col = cfa[(uint(iy) & 1u) * 2u + (uint(ix) & 1u)];
+                    if (col == 0u) { num.x += wt * v; den.x += wt; }
+                    else if (col == 1u) { num.y += wt * v; den.y += wt; }
+                    else { num.z += wt * v; den.z += wt; }
+                }
+            }
+        }
+        uint o = (gid.y * p.rectWidth + gid.x) * 3u;
+        out[o] = den.x > 1e-9f ? num.x / den.x : 0.0f;
+        out[o + 1] = den.y > 1e-9f ? num.y / den.y : 0.0f;
+        out[o + 2] = den.z > 1e-9f ? num.z / den.z : 0.0f;
+    }
+    """
+}

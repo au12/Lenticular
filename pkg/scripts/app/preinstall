@@ -1,0 +1,4 @@
+#!/bin/bash
+# Quit a running Lenticular so the new version replaces it cleanly.
+/usr/bin/pkill -x Lenticular 2>/dev/null || true
+exit 0

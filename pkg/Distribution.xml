@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Lenticular</title>
+    <organization>com.au12</organization>
+    <domains enable_localSystem="true"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <background file="background.png" mime-type="image/png" alignment="bottomleft" scaling="proportional"/>
+    <background-darkAqua file="background-dark.png" mime-type="image/png" alignment="bottomleft" scaling="proportional"/>
+
+    <choices-outline>
+        <line choice="app"/>
+        <line choice="launch"/>
+    </choices-outline>
+
+    <choice id="app" title="Lenticular" enabled="false" selected="true"
+            description="The app, plus the lenticular command in /usr/local/bin.">
+        <pkg-ref id="com.au12.lenticular.app"/>
+    </choice>
+    <choice id="launch" visible="false" enabled="false" selected="true" title="Open Lenticular">
+        <pkg-ref id="com.au12.lenticular.launch"/>
+    </choice>
+
+    <pkg-ref id="com.au12.lenticular.app" version="__VERSION__" onConclusion="none">LenticularApp.pkg</pkg-ref>
+    <pkg-ref id="com.au12.lenticular.launch" version="__VERSION__" onConclusion="none">LenticularLaunch.pkg</pkg-ref>
+</installer-gui-script>
