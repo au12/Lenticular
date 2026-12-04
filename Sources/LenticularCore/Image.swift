@@ -290,3 +290,16 @@ public struct RGBImage: Sendable {
         return out
     }
 }
+
+/// A value guarded by a lock, for collecting results from parallel work.
+public final class Locked<Value>: @unchecked Sendable {
+    private var value: Value
+    private let lock = NSLock()
+    public init(_ value: Value) { self.value = value }
+    @discardableResult
+    public func with<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock(); defer { lock.unlock() }
+        return body(&value)
+    }
+    public var current: Value { lock.lock(); defer { lock.unlock() }; return value }
+}

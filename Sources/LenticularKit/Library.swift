@@ -73,10 +73,10 @@ public final class BurstItem: ObservableObject, Identifiable {
 
     func loadThumbnails() {
         let items = frames
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .utility) { [self] in
             for f in items {
                 guard let img = Imaging.thumbnail(for: f.url, orientation: f.info.orientation, maxPixel: 360) else { continue }
-                await MainActor.run { self?.thumbnails[f.id] = img }
+                await MainActor.run { self.thumbnails[f.id] = img }
             }
         }
     }
@@ -102,7 +102,7 @@ public final class AppModel: ObservableObject {
         let known = Set(bursts.flatMap { $0.frames.map { $0.url.standardizedFileURL.path } })
         importing = true
         importStatus = "Reading files…"
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task.detached(priority: .userInitiated) { [self] in
             var files = [URL]()
             for u in urls {
                 var isDir: ObjCBool = false
@@ -116,19 +116,20 @@ public final class AppModel: ObservableObject {
             }
             files = files.filter { !known.contains($0.standardizedFileURL.path) }
             let found = files.count
-            var infos = [FrameInfo?](repeating: nil, count: files.count)
-            let lock = NSLock()
-            DispatchQueue.concurrentPerform(iterations: files.count) { i in
-                let info = try? RawDecoder.info(files[i])
-                lock.lock(); infos[i] = info; lock.unlock()
+            let collected = Locked([FrameInfo?](repeating: nil, count: files.count))
+            let list = files
+            DispatchQueue.concurrentPerform(iterations: list.count) { i in
+                let info = try? RawDecoder.info(list[i])
+                collected.with { $0[i] = info }
             }
-            var byID = [String: URL]()
-            for (i, u) in files.enumerated() { if let inf = infos[i] { byID[inf.id] = u } }
+            let infos = collected.current
+            var ids = [String: URL]()
+            for (i, u) in files.enumerated() { if let inf = infos[i] { ids[inf.id] = u } }
+            let byID = ids
             let groups = Bursts.group(infos.compactMap { $0 })
             let unreadable = infos.filter { $0 == nil }.count
             Diagnostics.event("import", ["files": .int(found), "bursts": .int(groups.count), "unreadable": .int(unreadable)])
             await MainActor.run {
-                guard let self else { return }
                 var firstNew: UUID?
                 for g in groups {
                     let items = g.frames.compactMap { inf -> FrameItem? in byID[inf.id].map { FrameItem(url: $0, info: inf) } }

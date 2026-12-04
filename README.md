@@ -79,14 +79,15 @@ The package is not notarized yet: if macOS says it can't check it, right-click t
 RAW burst ─► FlashRaw decode ─► sharpness scoring ─► keypoints + matching ─► joint homography solve
           ─► reference choice (largest crop × sharpness) ─► dense refinement + local flow (parallax)
           ─► per-pixel robustness (vs reference or consensus) ─► scale advice + auto-crop
-          ─► anisotropic kernel-regression merge on the GPU ─► verify & repair ─► DNG / TIFF / EXR
+          ─► anisotropic kernel-regression merge on the GPU ─► verify & repair ─► false-colour suppression
+          ─► DNG / TIFF / EXR
 ```
 
 The merge follows *Handheld Multi-Frame Super-Resolution* (Wronski et al., SIGGRAPH 2019) and its open reference implementation (Lafenetre, Facciolo & Eboli, IPOL 2023): every raw Bayer sample of every frame is splatted onto the output grid through an anisotropic Gaussian kernel shaped by the local image structure (sharp across edges, long along them, smooth in flat areas), weighted by how much that pixel of that frame can be trusted. No demosaicing happens before the merge, which is why the result can hold detail no single frame has.
 
-Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement that reaches a few hundredths of a pixel, noise- and alias-aware local flow, sharpness weighting per region, exposure matching, hot-pixel removal, auto-crop, a scale advisor and a verify-and-repair pass.
+Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement that reaches a few hundredths of a pixel, noise- and alias-aware local flow, sharpness weighting per region, exposure matching, hot-pixel removal, auto-crop, a scale advisor, a verify-and-repair pass and false-colour suppression.
 
-The engine (`LenticularCore`) is plain Swift with no Apple frameworks, tested on synthetic bursts with known ground truth: a 12-frame burst reconstructs at 2× within ~0.7 dB of perfect alignment, about 7.5 dB above upscaling the best single frame.
+The engine (`LenticularCore`) is plain Swift with no Apple frameworks, tested on synthetic bursts with known ground truth (a resolution chart over a dusk landscape, with optional parallax, moving objects, blurry and foreign frames): a 14-frame burst reconstructs at 2× about 9 dB above upscaling the best single frame, and the finest bar groups that alias in every frame resolve cleanly.
 
 ## Command line
 
@@ -95,6 +96,8 @@ lenticular stack ~/Pictures/burst-0412 -f dng,tiff16 -s auto
 lenticular stack IMG_*.CR3 --aspect 3:2 --remove-moving -o ~/Desktop/out
 lenticular info ~/Pictures/burst-0412          # metadata and burst grouping
 lenticular synthetic --frames 12 --moving      # self-test with ground truth (prints PSNR)
+lenticular simulate IMG_0412.CR3 --frames 12   # one of your RAWs becomes the scene of a simulated
+                                               # handheld burst; prints what the merge recovers
 lenticular gpu                                 # Metal merge vs CPU: agreement and speed
 ```
 

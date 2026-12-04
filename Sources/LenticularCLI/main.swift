@@ -83,24 +83,25 @@ final class ProgressPrinter {
 }
 
 func decodeAll(_ urls: [URL]) throws -> [StackInput] {
-    var results = [Int: StackInput]()
-    var errors = [String]()
-    let lock = NSLock()
+    let results = Locked([Int: StackInput]())
+    let errors = Locked([String]())
     let queue = OperationQueue()
     queue.maxConcurrentOperationCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
     for (i, u) in urls.enumerated() {
         queue.addOperation {
             do {
                 let d = try Diagnostics.time("decode", ["file": .string(u.lastPathComponent)]) { try RawDecoder.decode(u) }
-                lock.lock(); results[i] = StackInput(mosaic: d.mosaic, info: d.info); lock.unlock()
+                results.with { $0[i] = StackInput(mosaic: d.mosaic, info: d.info) }
             } catch {
-                lock.lock(); errors.append(error.localizedDescription); lock.unlock()
+                Diagnostics.log(.warning, "decode failed: \(error.localizedDescription)")
+                errors.with { $0.append(error.localizedDescription) }
             }
         }
     }
     queue.waitUntilAllOperationsAreFinished()
-    for e in errors { eprint("skipped: \(e)") }
-    return (0..<urls.count).compactMap { results[$0] }
+    for e in errors.current { eprint("skipped: \(e)") }
+    let r = results.current
+    return (0..<urls.count).compactMap { r[$0] }
 }
 
 func runStack(_ args: [String]) throws {

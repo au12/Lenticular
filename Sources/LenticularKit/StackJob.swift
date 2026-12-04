@@ -119,39 +119,16 @@ public final class StackJob: ObservableObject, Identifiable {
             let throttle = Throttle()
             do {
                 // 1. decode, a few files at a time
-                var decoded = [Int: StackInput]()
-                let lock = NSLock()
-                let group = DispatchGroup()
-                let gate = DispatchSemaphore(value: max(1, min(3, ProcessInfo.processInfo.activeProcessorCount / 3)))
-                var done = 0
-                for (i, f) in frames.enumerated() {
-                    gate.wait()
-                    if token.isCancelled { gate.signal(); break }
-                    group.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        defer { gate.signal(); group.leave() }
-                        let state: FrameState
-                        do {
-                            let d = try Diagnostics.time("decode", ["file": .string(f.url.lastPathComponent)]) { try RawDecoder.decode(f.url) }
-                            lock.lock(); decoded[i] = StackInput(mosaic: d.mosaic, info: d.info); lock.unlock()
-                            state = .decoded
-                        } catch {
-                            Diagnostics.log(.warning, "decode failed: \(error.localizedDescription)")
-                            state = .failed(error.localizedDescription)
-                        }
-                        lock.lock(); done += 1; let n = done; lock.unlock()
-                        Task { @MainActor in
-                            self.frameStates[i] = state
-                            self.fraction = 0.15 * Double(n) / Double(frames.count)
-                            self.detail = "Read \(n) of \(frames.count) RAW files"
-                        }
+                let decoded = StackJob.decodeAll(frames, token: token) { i, state, n in
+                    Task { @MainActor in
+                        self.frameStates[i] = state
+                        self.fraction = 0.15 * Double(n) / Double(frames.count)
+                        self.detail = "Read \(n) of \(frames.count) RAW files"
                     }
                 }
-                group.wait()
                 if token.isCancelled { throw StackError.cancelled }
                 let order = (0..<frames.count).filter { decoded[$0] != nil }
                 let inputs = order.map { decoded[$0]! }
-                decoded.removeAll()
 
                 // 2. stack
                 let engine = Engines.best(allowGPU: allowGPU)
@@ -281,6 +258,36 @@ public final class StackJob: ObservableObject, Identifiable {
         self.frameStates = states
         self.detail = detail
         self.engineName = Engines.gpu().status.available ? "GPU (\(Engines.gpu().status.name))" : "CPU"
+    }
+
+    /// Decodes every frame, a few at a time (each decode is itself multithreaded).
+    nonisolated static func decodeAll(_ frames: [FrameItem], token: CancelToken,
+                                      progress: @escaping @Sendable (Int, FrameState, Int) -> Void) -> [Int: StackInput] {
+        let decoded = Locked([Int: StackInput]())
+        let done = Locked(0)
+        let group = DispatchGroup()
+        let gate = DispatchSemaphore(value: max(1, min(3, ProcessInfo.processInfo.activeProcessorCount / 3)))
+        for (i, f) in frames.enumerated() {
+            gate.wait()
+            if token.isCancelled { gate.signal(); break }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { gate.signal(); group.leave() }
+                let state: FrameState
+                do {
+                    let d = try Diagnostics.time("decode", ["file": .string(f.url.lastPathComponent)]) { try RawDecoder.decode(f.url) }
+                    decoded.with { $0[i] = StackInput(mosaic: d.mosaic, info: d.info) }
+                    state = .decoded
+                } catch {
+                    Diagnostics.log(.warning, "decode failed: \(error.localizedDescription)")
+                    state = .failed(error.localizedDescription)
+                }
+                let n = done.with { v -> Int in v += 1; return v }
+                progress(i, state, n)
+            }
+        }
+        group.wait()
+        return decoded.current
     }
 
     nonisolated static func makeResult(_ result: StackResult, reference: StackInput, outputs: [URL], elapsed: TimeInterval) -> JobResult {
