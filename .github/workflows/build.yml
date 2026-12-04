@@ -165,8 +165,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest dist/Lenticular.pkg dist/Lenticular.zip --prerelease --title "Lenticular $VERSION (build $BUILD)" \
-            --notes "Latest build from ${GITHUB_SHA::7}. Download **Lenticular.pkg** and open it." --target "$GITHUB_SHA"
+          { echo "Build $BUILD from ${GITHUB_SHA::7}."; echo; cat docs/release-notes.md; } > out-notes.md
+          gh release create latest dist/Lenticular.pkg dist/Lenticular.zip --title "Lenticular $VERSION (build $BUILD)" \
+            --notes-file out-notes.md --target "$GITHUB_SHA" --latest
 
       - name: Publish tagged release
         if: startsWith(github.ref, 'refs/tags/v')
