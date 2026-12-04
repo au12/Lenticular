@@ -146,6 +146,27 @@ public enum Imaging {
         return rotate(thumb, orientation: orientation)
     }
 
+    /// The scene fingerprint used to group files into bursts: the embedded preview, tiny and gray,
+    /// in sensor orientation (frames with another orientation are a new burst anyway).
+    public static func signature(for url: URL) -> SceneSignature? {
+        guard let jpeg = RawDecoder.previewJPEG(url), let src = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                     kCGImageSourceThumbnailMaxPixelSize: 160,
+                                     kCGImageSourceCreateThumbnailWithTransform: false]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let w = thumb.width, h = thumb.height
+        guard w >= SceneSignature.width, h >= SceneSignature.height,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(thumb, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let data = ctx.data else { return nil }
+        let bpr = ctx.bytesPerRow
+        let buf = UnsafeBufferPointer(start: data.bindMemory(to: UInt8.self, capacity: bpr * h), count: bpr * h)
+        return SceneSignature(gray: buf, width: w, height: h, bytesPerRow: bpr)
+    }
+
     static func rotate(_ image: CGImage, orientation: Int) -> CGImage? {
         let w = image.width, h = image.height
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: displaySpace,

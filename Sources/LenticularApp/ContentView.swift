@@ -20,6 +20,9 @@ struct ContentView: View {
                     BurstDetail(burst: b)
                         .id(b.id)
                         .transition(.opacity.combined(with: .scale(scale: 0.99)))
+                } else if model.selection.count > 1 {
+                    MultiBurstView()
+                        .transition(.opacity)
                 } else {
                     WelcomeView(showImporter: $showImporter)
                         .transition(.opacity)
@@ -126,17 +129,26 @@ struct Sidebar: View {
                         ForEach(model.bursts) { b in
                             BurstRow(burst: b)
                                 .tag(b.id)
-                                .contextMenu {
-                                    Button("Stack") { model.stack(b) }.disabled(b.isRunning)
-                                    Button("Reveal Originals in Finder") { NSWorkspace.shared.activateFileViewerSelecting(b.frames.map(\.url)) }
-                                    Divider()
-                                    Button("Remove", role: .destructive) { model.remove(b) }
-                                }
                         }
                     }
                 }
             }
             .listStyle(.sidebar)
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                let items = model.bursts.filter { ids.contains($0.id) }
+                if items.count > 1 {
+                    Button("Merge \(items.count) Bursts into One") { withAnimation { model.merge(ids) } }
+                        .disabled(model.mergeProblem(ids) != nil)
+                    Button("Stack \(items.count) Bursts") { items.forEach { model.stack($0) } }
+                    Divider()
+                    Button("Remove \(items.count) Bursts", role: .destructive) { model.remove(ids: ids) }
+                } else if let b = items.first {
+                    Button("Stack") { model.stack(b) }.disabled(b.isRunning)
+                    Button("Reveal Originals in Finder") { NSWorkspace.shared.activateFileViewerSelecting(b.frames.map(\.url)) }
+                    Divider()
+                    Button("Remove", role: .destructive) { model.remove(b) }
+                }
+            }
             .overlay {
                 if model.bursts.isEmpty {
                     VStack(spacing: 10) {

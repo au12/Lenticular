@@ -102,7 +102,7 @@ public struct RobustnessParameters: Codable, Sendable {
 /// motion, occlusion or misalignment.
 public enum Robustness {
     /// Robustness of one frame, on the reference's proxy grid, as 0...255.
-    public static func map(reference: Guide, frame: Mosaic, H: Mat3, flow: FlowField, gain: Float,
+    public static func map(reference: Guide, frame: Mosaic, H: Mat3, flow: FlowField, gain: Float, localGain: GainField? = nil,
                            noiseSigma: Float, parameters p: RobustnessParameters = RobustnessParameters()) -> [UInt8] {
         let W = reference.width, Hh = reference.height
         let fg = Guide(mosaic: frame, gain: gain)
@@ -116,13 +116,14 @@ public enum Robustness {
         // local motion: how much the flow changes between neighbouring tiles
         let gw = flow.gridWidth, gh = flow.gridHeight
         var irregular = [Bool](repeating: false, count: gw * gh)
+        let reach = max(1, 16 / flow.tileSize)          // compare cells about 16 proxy pixels apart
         for ty in 0..<gh {
             for tx in 0..<gw {
                 let i = ty * gw + tx
                 var m: Float = 0
                 for oy in -1...1 {
                     for ox in -1...1 {
-                        let xx = tx + ox, yy = ty + oy
+                        let xx = tx + ox * reach, yy = ty + oy * reach
                         if xx < 0 || yy < 0 || xx >= gw || yy >= gh { continue }
                         let j = yy * gw + xx
                         m = max(m, abs(flow.dx[j] - flow.dx[i]) + abs(flow.dy[j] - flow.dy[i]))
@@ -150,9 +151,11 @@ public enum Robustness {
                         let fx = Float(qx - Double(x0)), fy = Float(qy - Double(y0))
                         let j00 = y0 * fw + x0, j10 = j00 + 1, j01 = j00 + fw, j11 = j01 + 1
                         let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy
-                        let fY = fg.y[j00] * w00 + fg.y[j10] * w10 + fg.y[j01] * w01 + fg.y[j11] * w11
-                        let fCg = fg.cg[j00] * w00 + fg.cg[j10] * w10 + fg.cg[j01] * w01 + fg.cg[j11] * w11
-                        let fCo = fg.co[j00] * w00 + fg.co[j10] * w10 + fg.co[j01] * w01 + fg.co[j11] * w11
+                        // the guide is square-rooted, so a brightness factor enters as its root
+                        let lg = localGain.map { $0.value(px, py).squareRoot() } ?? 1
+                        let fY = (fg.y[j00] * w00 + fg.y[j10] * w10 + fg.y[j01] * w01 + fg.y[j11] * w11) * lg
+                        let fCg = (fg.cg[j00] * w00 + fg.cg[j10] * w10 + fg.cg[j01] * w01 + fg.cg[j11] * w11) * lg
+                        let fCo = (fg.co[j00] * w00 + fg.co[j10] * w10 + fg.co[j01] * w01 + fg.co[j11] * w11) * lg
                         var dY = reference.y[i] - fY; dY *= dY
                         var dG = reference.cg[i] - fCg; dG *= dG
                         var dO = reference.co[i] - fCo; dO *= dO
@@ -208,7 +211,7 @@ public enum Robustness {
     }
 }
 
-public struct KernelParameters: Codable, Sendable {
+public struct KernelParameters: Codable, Sendable, Equatable {
     public var sigmaDetail: Float
     public var kDenoise: Float
     public var dTh: Float
@@ -338,7 +341,7 @@ public struct PrecisionMap: Sendable {
                                     let a1 = invBase + (invShrink - invBase) * tShrink
                                     let a2 = invBase + (invStretch - invBase) * coherence
                                     let k1 = a1 + (invBlur - a1) * tBlur
-                                    let k2 = a2 + (invBlur - a2) * coherence
+                                    let k2 = a2 + (invBlur - a2) * tBlur
                                     let i = qy * W + qx
                                     px[i] = k1 * k1 * e1x * e1x + k2 * k2 * e2x * e2x
                                     py[i] = k1 * k1 * e1y * e1y + k2 * k2 * e2y * e2y

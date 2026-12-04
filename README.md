@@ -20,11 +20,13 @@
 | | |
 |---|---|
 | **Up to 2× linear resolution** | A 30 MP EOS R becomes a ~100 MP image, a 50 MP 5DS R up to ~200 MP, with real recovered detail rather than interpolation. The scale advisor measures how much your hand actually moved and tells you what the burst supports. |
-| **Magically lines everything up** | Keypoint matching, a joint bundle adjustment over every frame, a dense sub-pixel refinement of each frame's homography, then local motion correction for parallax and lens distortion. It copes with shakes of dozens of pixels and a few degrees of rotation. |
+| **Magically lines everything up** | Keypoint matching, a joint bundle adjustment over every frame, a dense sub-pixel refinement of each frame's homography, local motion correction for parallax and lens distortion, then a per-pixel pass that gets every textured patch to within a few hundredths of a pixel. It copes with shakes of hundreds of pixels and a few degrees of rotation, and it evens out the vignetting that moves with the camera. |
 | **Never ghosts** | Every pixel of every frame is checked against the reference (or the burst's consensus) before it counts. Passers-by, cars, leaves and water are kept from one frame or erased entirely. |
 | **Leaves out what hurts** | Blurry frames, frames from a different moment and frames that won't line up are dropped automatically, each with a plain-language reason. Partly soft frames count less exactly where they are soft. |
 | **Crops itself** | The result is trimmed to the area enough frames covered, so there are no ragged edges or half-merged borders. Keep the camera's aspect ratio or lock any other. |
 | **Verifies its own work** | After merging, the result is projected back into every frame; tiles where a frame disagrees are re-merged without it. |
+| **Sharp, not just clean** | Capture sharpening (Richardson-Lucy deconvolution, calibrated on simulated bursts) undoes the softness the merge itself adds, so the recovered detail shows at 100%. Flat areas stay smooth; turn it off if you sharpen in your raw editor. |
+| **Knows a series when it sees one** | Files are grouped by camera, lens, settings and what the frames show, so a pause to re-brace doesn't split a burst. Merge bursts or split one by hand when you know better. |
 | **Files your editor wants** | Linear DNG (white balance stays editable), 16-bit TIFF in ProPhoto RGB or Display P3, 32-bit float TIFF, OpenEXR, JPEG and HEIF. Several at once. |
 | **Fast** | The merge runs on the GPU (Metal), checked against the CPU reference implementation the first time it runs on your Mac. RAW decoding is FlashRaw (Rust). |
 
@@ -48,11 +50,11 @@ The package is not notarized yet: if macOS says it can't check it, right-click t
 
 ## Using it
 
-1. Drop RAW files or a folder on the window. Lenticular splits them into bursts by camera and timing.
-2. Check the frames: click one to leave it out, right-click to make it the reference.
+1. Drop RAW files or a folder on the window. Lenticular splits them into bursts by camera, settings and scene; a pause of a few seconds in the same spot stays one burst.
+2. Check the frames: click one to leave it out, right-click to make it the reference or to split the burst there. To combine bursts, select them (⌘-click) and choose **Merge** (⇧⌘M).
 3. Pick a resolution (Auto is a good default), a crop, and the formats to save.
 4. Press **Stack** (⌘↩). Several bursts? **Stack All** queues them.
-5. Compare: drag the divider between the single frame and the merge, click anywhere for a 100% loupe, and turn on the trust map to see where frames were rejected.
+5. Compare: drag the divider between the single frame and the merge, switch to **100%** or **200%** to see actual pixels side by side (drag to move around; the single frame gets the same sharpening, so it's like for like), and turn on the trust map to see where frames were rejected. Judge sharpness at 100%: at fit-to-window size every image looks alike.
 
 ### Which format for which editor
 
@@ -78,14 +80,17 @@ The package is not notarized yet: if macOS says it can't check it, right-click t
 ```
 RAW burst ─► FlashRaw decode ─► sharpness scoring ─► keypoints + matching ─► joint homography solve
           ─► reference choice (largest crop × sharpness) ─► dense refinement + local flow (parallax)
+          ─► per-pixel inverse search (alias-guarded) ─► brightness evening (moving vignetting)
           ─► per-pixel robustness (vs reference or consensus) ─► scale advice + auto-crop
           ─► anisotropic kernel-regression merge on the GPU ─► verify & repair ─► false-colour suppression
-          ─► DNG / TIFF / EXR
+          ─► capture sharpening (deconvolution) ─► DNG / TIFF / EXR
 ```
 
 The merge follows *Handheld Multi-Frame Super-Resolution* (Wronski et al., SIGGRAPH 2019) and its open reference implementation (Lafenetre, Facciolo & Eboli, IPOL 2023): every raw Bayer sample of every frame is splatted onto the output grid through an anisotropic Gaussian kernel shaped by the local image structure (sharp across edges, long along them, smooth in flat areas), weighted by how much that pixel of that frame can be trusted. No demosaicing happens before the merge, which is why the result can hold detail no single frame has.
 
-Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement that reaches a few hundredths of a pixel, noise- and alias-aware local flow, sharpness weighting per region, exposure matching, hot-pixel removal, auto-crop, a scale advisor, a verify-and-repair pass and false-colour suppression.
+Lenticular adds the parts a desktop tool needs to work on any burst you throw at it: global keypoint alignment with a bundle adjustment across all frames, a dense homography refinement, noise- and alias-aware local flow followed by a per-pixel inverse search (in the spirit of DIS optical flow) that refuses to chase aliases, sharpness weighting per region, exposure matching and a smooth per-frame brightness correction for vignetting that moved with the camera, hot-pixel removal, auto-crop, a scale advisor, a verify-and-repair pass, false-colour suppression and capture sharpening.
+
+Super-resolution lives or dies on alignment: a residual error of a few tenths of a pixel either blurs the merge or makes the robustness model reject the frame there, and the result falls back to the reference frame's own resolution — cleaner, but no sharper. On a real 10-frame handheld burst with parallax and a 280-pixel shake, the per-pixel pass cut the typical misalignment on the subject by 3–6×, which let all ten frames contribute instead of four.
 
 The engine (`LenticularCore`) is plain Swift with no Apple frameworks, tested on synthetic bursts with known ground truth (a resolution chart over a dusk landscape, with optional parallax, moving objects, blurry and foreign frames): a 14-frame burst reconstructs at 2× about 9 dB above upscaling the best single frame, and the finest bar groups that alias in every frame resolve cleanly.
 
@@ -94,7 +99,7 @@ The engine (`LenticularCore`) is plain Swift with no Apple frameworks, tested on
 ```bash
 lenticular stack ~/Pictures/burst-0412 -f dng,tiff16 -s auto
 lenticular stack IMG_*.CR3 --aspect 3:2 --remove-moving -o ~/Desktop/out
-lenticular info ~/Pictures/burst-0412          # metadata and burst grouping
+lenticular info ~/Pictures/burst-0412          # metadata, burst grouping and why each burst ends
 lenticular synthetic --frames 12 --moving      # self-test with ground truth (prints PSNR)
 lenticular simulate IMG_0412.CR3 --frames 12   # one of your RAWs becomes the scene of a simulated
                                                # handheld burst; prints what the merge recovers

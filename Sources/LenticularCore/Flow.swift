@@ -62,7 +62,23 @@ public struct FlowReference: Sendable {
     /// Gaussian smoothing applied before matching. It removes the near-Nyquist detail whose aliases
     /// move differently from the scene (bricks, fabric, resolution charts) and would fool the matcher.
     public let blur: Float
-    public init(proxy: Plane, levels n: Int = 3, blur: Float = 1.5) {
+    /// Per level, the share of each pixel's neighbourhood where the proxy carries aliases (content
+    /// that doesn't move with the scene); empty when unknown.
+    public let aliased: [Plane]
+
+    /// Noise per pixel of pyramid level `L`. The smoothing makes neighbouring pixels' noise alike, so
+    /// halving the resolution barely lowers it (white noise would halve): the blur and the box filters
+    /// add up to one wider Gaussian, and a Gaussian of width s keeps 1/(2·sqrt(pi)·s) of white noise.
+    public func noise(level L: Int) -> Float {
+        guard L > 0 else { return noise }
+        let b = max(blur, 0.5)
+        let wide = (b * b + (Float(1 << (2 * L)) - 1) / 12).squareRoot()
+        return noise * b / wide
+    }
+
+    /// `shifted`: the reference's proxy built half a pixel over (`Mosaic.shiftedProxy`), which
+    /// reveals where the proxy is aliased.
+    public init(proxy: Plane, shifted: Plane? = nil, levels n: Int = 3, blur: Float = 1.5, aliasRatio: Float = 0.08) {
         self.blur = blur
         var l = [proxy.blurred(sigma: blur)]
         for _ in 1..<n { l.append(l.last!.downsampled2()) }
@@ -70,6 +86,41 @@ public struct FlowReference: Sendable {
         // white noise through a 2D Gaussian keeps 1/(2·sqrt(pi)·sigma) of its deviation
         let keep: Float = blur > 0.05 ? 1 / (2 * Float.pi.squareRoot() * blur) : 1
         noise = max(1e-5, proxy.noiseSigma() * keep)
+        guard let sh = shifted, sh.width == proxy.width, sh.height == proxy.height else { aliased = []; return }
+        // Compare the shifted proxy with the proxy interpolated half a pixel over, both as the
+        // matcher sees them (blurred). What's left that the local gradient can't account for is alias.
+        let A = l[0], B = sh.blurred(sigma: blur)
+        let w = A.width, h = A.height
+        var diff = Plane(width: w, height: h), grad = Plane(width: w, height: h)
+        A.data.withUnsafeBufferPointer { ab in
+            B.data.withUnsafeBufferPointer { bb in
+                diff.data.withUnsafeMutableBufferPointer { db in
+                    grad.data.withUnsafeMutableBufferPointer { gb in
+                        let a = ab.baseAddress!, b = bb.baseAddress!, d = db.baseAddress!, g = gb.baseAddress!
+                        Parallel.bands(h) { rows in
+                            for y in rows {
+                                let y1 = min(y + 1, h - 1), ym = max(y - 1, 0)
+                                for x in 0..<w {
+                                    let x1 = min(x + 1, w - 1), xm = max(x - 1, 0)
+                                    let half = 0.25 * (a[y * w + x] + a[y * w + x1] + a[y1 * w + x] + a[y1 * w + x1])
+                                    let e = b[y * w + x] - half
+                                    d[y * w + x] = e * e
+                                    let gx = 0.5 * (a[y * w + x1] - a[y * w + xm]), gy = 0.5 * (a[y1 * w + x] - a[ym * w + x])
+                                    g[y * w + x] = gx * gx + gy * gy
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ds = diff.blurred(sigma: 4), gs = grad.blurred(sigma: 4)
+        let floor = 4 * noise * noise
+        var mask = Plane(width: w, height: h)
+        for i in 0..<(w * h) { mask.data[i] = ds.data[i] > aliasRatio * gs.data[i] + floor ? 1 : 0 }
+        var m = [mask.blurred(sigma: 2)]
+        for _ in 1..<n { m.append(m.last!.downsampled2()) }
+        aliased = m
     }
 }
 
@@ -126,10 +177,12 @@ struct LevelGrid {
 
 public enum LocalAlign {
     /// Warps `frame` (proxy) into the reference's geometry through `H` (reference -> frame).
-    /// Pixels that fall outside the frame are NaN.
-    public static func warp(_ frame: Plane, H: Mat3, width: Int, height: Int) -> Plane {
+    /// Pixels that fall outside the frame, or within `margin` pixels of its edge (where a blur
+    /// applied to the frame saw clamped borders instead of the scene), are NaN.
+    public static func warp(_ frame: Plane, H: Mat3, width: Int, height: Int, margin: Double = 0) -> Plane {
         var out = Plane(width: width, height: height)
         let h = H.m
+        let x0 = margin, y0 = margin, x1 = Double(frame.width) - margin, y1 = Double(frame.height) - margin
         out.data.withUnsafeMutableBufferPointer { ob in
             let o = ob.baseAddress!
             Parallel.bands(height) { rows in
@@ -140,6 +193,7 @@ public enum LocalAlign {
                         let w = h[6] * px + h[7] * py + h[8]
                         let qx = (h[0] * px + h[1] * py + h[2]) / w
                         let qy = (h[3] * px + h[4] * py + h[5]) / w
+                        if margin > 0 && (qx < x0 || qy < y0 || qx > x1 || qy > y1) { o[y * width + x] = .nan; continue }
                         o[y * width + x] = frame.sample(qx, qy) ?? .nan
                     }
                 }
@@ -451,10 +505,11 @@ public enum LocalAlign {
     }
 
     /// Zeroes residual motion too small to stand clear of the measurement noise.
-    static func regularizeDeadband(_ f: inout FlowField) {
+    static func regularizeDeadband(_ f: inout FlowField, width: Float) {
+        guard width > 0 else { return }
         for i in 0..<f.dx.count {
             let m = (f.dx[i] * f.dx[i] + f.dy[i] * f.dy[i]).squareRoot()
-            let keep = max(0, min(1, (m - 0.25) / 0.25))
+            let keep = max(0, min(1, (m - width) / width))
             f.dx[i] *= keep; f.dy[i] *= keep
         }
     }
@@ -462,12 +517,12 @@ public enum LocalAlign {
     /// Two passes: measure the residual flow, use the confident part of it to sharpen the global
     /// homography (a dense, sub-pixel refinement of the keypoint fit), then measure again.
     public static func refine(reference: FlowReference, frame: Plane, H: Mat3, tileSize: Int = 16,
-                              extraSearch: Int = 0, seed: FlowField? = nil) -> (H: Mat3, flow: FlowField) {
+                              extraSearch: Int = 0, seed: FlowField? = nil, deadband: Float = 0.25) -> (H: Mat3, flow: FlowField) {
         var first = align(reference: reference, frame: frame, H: H, tileSize: tileSize, extraSearch: extraSearch, seed: seed,
                           deadband: false)
         func finished(_ f: FlowField) -> FlowField {
             var g = f
-            regularizeDeadband(&g)
+            regularizeDeadband(&g, width: deadband)
             return g
         }
         var pairs = [PointPair]()
@@ -509,7 +564,7 @@ public enum LocalAlign {
             }
         }
         if best == H { first = finished(first); return (H, first) }
-        let second = align(reference: reference, frame: frame, H: best, tileSize: tileSize, extraSearch: 0, seed: nil)
-        return (best, second)
+        let second = align(reference: reference, frame: frame, H: best, tileSize: tileSize, extraSearch: 0, seed: nil, deadband: false)
+        return (best, finished(second))
     }
 }

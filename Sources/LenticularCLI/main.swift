@@ -6,7 +6,7 @@ import LenticularDebug
 import LenticularKit
 #endif
 
-let version = "1.0.0"
+let version = "1.1.0"
 
 func eprint(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
@@ -32,7 +32,14 @@ STACK OPTIONS
   --remove-moving       erase passers-by (compare against the burst's consensus)
   --no-crop             keep the reference frame's full area
   --no-verify           skip the verify-and-repair pass
+  --sharpen N           capture sharpening: 0 off, 1 natural (default), up to 1.5
   --debug               record telemetry; --report FILE writes the diagnostics bundle
+
+TESTING AIDS
+  --crop X,Y,W,H        merge only this part of the sensor (fast experiments)
+  --compare FILE.ppm    write single frame | merge crops (top) and both sharpened (bottom)
+  --compare-center LIST "x,y;x,y" as fractions of the output, or raw pixels of the reference
+  --no-dense            tile alignment only (no per-pixel refinement)
 """
 
 func collectFiles(_ paths: [String]) -> [URL] {
@@ -111,6 +118,10 @@ func runStack(_ args: [String]) throws {
     var settings = StackSettings()
     var referenceName: String? = nil
     var report: String? = nil
+    var cropRect: PixelRect? = nil
+    var compare: String? = nil
+    var compareCenters = [(0.5, 0.5)]
+    var compareSharpen: Float = 1
     var i = 0
     func next() throws -> String {
         i += 1
@@ -121,7 +132,9 @@ func runStack(_ args: [String]) throws {
         let a = args[i]
         switch a {
         case "-o", "--output": output = try next()
-        case "-f", "--format": formats = try parseFormats(try next())
+        case "-f", "--format":
+            let v = try next()
+            formats = v == "none" ? [] : try parseFormats(v)
         case "-s", "--scale":
             let v = try next()
             if v != "auto" {
@@ -140,6 +153,26 @@ func runStack(_ args: [String]) throws {
         case "--no-verify": settings.verify = false
         case "--debug": DebugRecorder.shared.start()
         case "--report": report = try next(); DebugRecorder.shared.start()
+        // testing aids
+        case "--crop":
+            let v = try next().split(separator: ",").compactMap { Int($0) }
+            guard v.count == 4 else { throw CLIError(description: "--crop X,Y,W,H") }
+            cropRect = PixelRect(x: v[0] & ~1, y: v[1] & ~1, width: v[2] & ~1, height: v[3] & ~1)
+        case "--compare": compare = try next()
+        case "--compare-center":
+            compareCenters = try next().split(separator: ";").compactMap { pair -> (Double, Double)? in
+                let v = pair.split(separator: ",").compactMap { Double($0) }
+                return v.count == 2 ? (v[0], v[1]) : nil
+            }
+        case "--no-dense": settings.denseAlignment = false
+        case "--compare-sharpen": compareSharpen = Float(try next()) ?? 1
+        case "--deadband": settings.flowDeadband = Float(try next()) ?? settings.flowDeadband
+        case "--sharpen": settings.sharpen = Float(try next()) ?? 0
+        case "--no-false-color": settings.suppressFalseColor = false
+        case "--kernel":
+            let v = try next().split(separator: ",").compactMap { Float($0) }
+            guard v.count == 6 else { throw CLIError(description: "--kernel sigma,kDenoise,dTh,dTr,stretch,shrink") }
+            settings.kernel = KernelParameters(sigmaDetail: v[0], kDenoise: v[1], dTh: v[2], dTr: v[3], kStretch: v[4], kShrink: v[5])
         default:
             if a.hasPrefix("-") { throw CLIError(description: "unknown option \(a)") }
             files.append(a)
@@ -150,7 +183,18 @@ func runStack(_ args: [String]) throws {
     guard urls.count >= 3 else { throw CLIError(description: "need at least 3 RAW files (got \(urls.count))") }
     eprint("Decoding \(urls.count) files with FlashRaw \(RawDecoder.version)…")
     let t0 = Date()
-    let inputs = try decodeAll(urls)
+    var inputs = try decodeAll(urls)
+    if let c = cropRect {
+        inputs = inputs.map { inp in
+            var m = Mosaic(width: c.width, height: c.height, cfa: inp.mosaic.cfa)
+            for y in 0..<c.height {
+                for x in 0..<c.width { m.data[y * c.width + x] = inp.mosaic.data[(c.y + y) * inp.mosaic.width + c.x + x] }
+            }
+            var info = inp.info
+            info.width = c.width; info.height = c.height
+            return StackInput(mosaic: m, info: info)
+        }
+    }
     eprint(String(format: "Decoded %d frames in %.1f s (%@, %d×%d)", inputs.count, Date().timeIntervalSince(t0),
                   inputs.first?.info.camera ?? "?", inputs.first?.mosaic.width ?? 0, inputs.first?.mosaic.height ?? 0))
     if let r = referenceName {
@@ -174,6 +218,40 @@ func runStack(_ args: [String]) throws {
     for d in result.quality.details { eprint("  · \(d)") }
     for f in result.frames where !f.kept { eprint("  ✗ \(f.name): \(f.reason ?? "dropped")") }
 
+    for (ci, center) in compareCenters.enumerated() {
+        guard let base = compare else { break }
+        let cmp = compareCenters.count == 1 ? base : base.replacingOccurrences(of: ".ppm", with: "_\(ci).ppm")
+        // single frame (bilinear demosaic) | merge, 100% crops, tone mapped alike; then both with the
+        // same capture sharpening
+        let size = min(600, min(result.image.width, result.image.height) - 2 * 48)
+        let m = 48
+        // fractions of the output, or (both above 1) the reference frame's raw pixel coordinates
+        let raw = center.0 > 1 && center.1 > 1
+        let px = raw ? center.0 * result.scale - Double(result.outputRect.x) : Double(result.image.width) * center.0
+        let py = raw ? center.1 * result.scale - Double(result.outputRect.y) : Double(result.image.height) * center.1
+        let cx = max(m, min(result.image.width - size - m, Int(px) - size / 2)), cy = max(m, min(result.image.height - size - m, Int(py) - size / 2))
+        let big = PixelRect(x: cx - m, y: cy - m, width: size + 2 * m, height: size + 2 * m)
+        let inner = PixelRect(x: m, y: m, width: size, height: size)
+        let merged = result.image.cropped(big)
+        let o = result.outputRect
+        let single = Demosaic.render(inputs[result.referenceIndex].mosaic, scale: result.scale,
+                                     rect: PixelRect(x: o.x + big.x, y: o.y + big.y, width: big.width, height: big.height))
+        let sp = CaptureSharpen.Parameters.forMerge(scale: result.scale, strength: compareSharpen)
+        var mergedS = merged, singleS = single
+        CaptureSharpen.apply(&mergedS, parameters: sp, wb: result.color.whiteBalance)
+        CaptureSharpen.apply(&singleS, parameters: sp, wb: result.color.whiteBalance)
+        let ex = ToneMap.autoExposure(merged.cropped(inner), wb: result.color.whiteBalance)
+        let panels = [single, merged, singleS, mergedS].map { ToneMap.render8($0.cropped(inner), color: result.color, exposure: ex) }
+        var ppm = Data("P6\n\(size * 2) \(size * 2)\n255\n".utf8)
+        for row in 0..<2 {
+            for y in 0..<size {
+                ppm.append(contentsOf: panels[row * 2][(y * size * 3)..<((y + 1) * size * 3)])
+                ppm.append(contentsOf: panels[row * 2 + 1][(y * size * 3)..<((y + 1) * size * 3)])
+            }
+        }
+        try ppm.write(to: URL(fileURLWithPath: cmp))
+        eprint("compare: [single | Lenticular] over [both sharpened] → \(cmp)")
+    }
     let outDir = URL(fileURLWithPath: output.map { ($0 as NSString).expandingTildeInPath } ?? urls[0].deletingLastPathComponent().path)
     try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
     let base = (result.referenceInfo.fileName as NSString).deletingPathExtension
@@ -194,21 +272,42 @@ func runStack(_ args: [String]) throws {
 }
 
 func runInfo(_ args: [String]) throws {
-    let urls = collectFiles(args)
+    var rest = args
+    var previews: String? = nil
+    if let k = rest.firstIndex(of: "--previews"), k + 1 < rest.count { previews = rest[k + 1]; rest.removeSubrange(k...(k + 1)) }
+    let urls = collectFiles(rest)
     var infos = [FrameInfo]()
     for u in urls {
         do {
             let i = try RawDecoder.info(u)
             infos.append(i)
-            print("\(i.fileName): \(i.camera) · \(i.width)×\(i.height) · \(i.exposureLabel) · \(i.lens) · CFA \(CFAPattern(colors: i.cfa)) · WB \(i.whiteBalance.map { String(format: "%.2f", $0) }.joined(separator: "/"))\(i.isFullRaw ? "" : " · not a full RAW")")
+            if let dir = previews, let jpeg = RawDecoder.previewJPEG(u) {
+                try? jpeg.write(to: URL(fileURLWithPath: dir).appendingPathComponent(u.deletingPathExtension().lastPathComponent + ".jpg"))
+            }
+            let when = i.captureTime.map { t -> String in
+                let f = DateFormatter()
+                f.dateFormat = "HH:mm:ss.SS"
+                return f.string(from: t)
+            } ?? "no time"
+            print("\(i.fileName): \(when) · \(i.camera) · \(i.width)×\(i.height) · \(i.exposureLabel) · \(i.lens) · CFA \(CFAPattern(colors: i.cfa)) · WB \(i.whiteBalance.map { String(format: "%.2f", $0) }.joined(separator: "/"))\(i.isFullRaw ? "" : " · not a full RAW")")
         } catch {
             print("\(u.lastPathComponent): \(error.localizedDescription)")
         }
     }
-    let bursts = Bursts.group(infos)
+    var signatures = [String: SceneSignature]()
+    #if canImport(LenticularKit)
+    for u in urls { if let s = Imaging.signature(for: u) { signatures[u.path] = s } }
+    #endif
+    let bursts = Bursts.group(infos, signatures: signatures)
     if bursts.count > 0 {
         print("\n\(bursts.count) burst\(bursts.count == 1 ? "" : "s"):")
-        for b in bursts { print("  \(b.title) — \(Bursts.verdict(b).message)") }
+        for (k, b) in bursts.enumerated() {
+            print("  \(b.title) — \(Bursts.verdict(b).message)")
+            if k + 1 < bursts.count, let a = b.frames.last, let n = bursts[k + 1].frames.first,
+               let why = Bursts.split(a, n, signatures: signatures) {
+                print("    ↳ new burst after \(a.fileName): \(why)")
+            }
+        }
     }
 }
 
@@ -218,6 +317,9 @@ func runSynthetic(_ args: [String]) throws {
     var noVerify = false
     var removeMoving = false
     var previewPath: String? = nil
+    var sharpen: Float = 1
+    var noDense = false
+    var deadbandOverride: Float? = nil
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -234,6 +336,9 @@ func runSynthetic(_ args: [String]) throws {
         case "--no-verify": noVerify = true
         case "--remove-moving": removeMoving = true
         case "--save-preview": i += 1; previewPath = args[i]
+        case "--sharpen": i += 1; sharpen = Float(args[i]) ?? 1
+        case "--no-dense": noDense = true
+        case "--deadband": i += 1; deadbandOverride = Float(args[i])
         default: throw CLIError(description: "unknown option \(args[i])")
         }
         i += 1
@@ -248,6 +353,9 @@ func runSynthetic(_ args: [String]) throws {
     settings.scale = 2
     settings.verify = !noVerify
     settings.removeMovingObjects = removeMoving
+    settings.sharpen = sharpen
+    settings.denseAlignment = !noDense
+    if let d = deadbandOverride { settings.flowDeadband = d }
     let progress = ProgressPrinter()
     let t = Date()
     let result = try StackPipeline().run(inputs, settings: settings) { progress.update($0) }
@@ -290,6 +398,11 @@ func runSynthetic(_ args: [String]) throws {
 func runSimulate(_ args: [String]) throws {
     guard let path = args.first(where: { !$0.hasPrefix("-") }) else { throw CLIError(description: "simulate needs a RAW file") }
     var frames = 12, shift = 6.0, rotation = 0.8, noVerify = false, removeMoving = false
+    var noiseGain = 1.0
+    var crop: PixelRect? = nil
+    var dump: String? = nil
+    var settings = StackSettings()
+    settings.scale = 2
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -298,12 +411,30 @@ func runSimulate(_ args: [String]) throws {
         case "--rotation": i += 1; rotation = Double(args[i]) ?? rotation
         case "--no-verify": noVerify = true
         case "--remove-moving": removeMoving = true
+        case "--noise": i += 1; noiseGain = Double(args[i]) ?? 1
+        case "--scale": i += 1; settings.scale = Double(args[i]) ?? 2
+        case "--dump": i += 1; dump = args[i]
+        case "--deadband": i += 1; settings.flowDeadband = Float(args[i]) ?? settings.flowDeadband
+        case "--sharpen": i += 1; settings.sharpen = Float(args[i]) ?? 0
+        case "--kernel":
+            i += 1
+            let v = args[i].split(separator: ",").compactMap { Float($0) }
+            if v.count == 6 { settings.kernel = KernelParameters(sigmaDetail: v[0], kDenoise: v[1], dTh: v[2], dTr: v[3], kStretch: v[4], kShrink: v[5]) }
+        case "--crop":
+            i += 1
+            let v = args[i].split(separator: ",").compactMap { Int($0) }
+            if v.count == 4 { crop = PixelRect(x: v[0] & ~1, y: v[1] & ~1, width: v[2] & ~3, height: v[3] & ~3) }
         default: break
         }
         i += 1
     }
     let decoded = try RawDecoder.decode(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
-    let m = decoded.mosaic
+    var m = decoded.mosaic
+    if let c = crop {
+        var cm = Mosaic(width: c.width, height: c.height, cfa: m.cfa)
+        for y in 0..<c.height { for x in 0..<c.width { cm.data[y * c.width + x] = m.data[(c.y + y) * m.width + c.x + x] } }
+        m = cm
+    }
     let scene = Demosaic.render(m, scale: 1, rect: PixelRect(x: 0, y: 0, width: m.width, height: m.height))
     let W = (m.width / 2) & ~1, H = (m.height / 2) & ~1
     print("Scene \(m.width)×\(m.height) from \(decoded.info.fileName); simulated camera \(W)×\(H), \(frames) frames")
@@ -338,7 +469,7 @@ func runSimulate(_ args: [String]) throws {
                             acc += sampleScene(2 * p.x, 2 * p.y, c)
                         }
                         var v = Double(acc / 4)
-                        v += (0.0002 * max(v, 0) + 0.0004 * 0.0004).squareRoot() * noise[iy * W + ix]
+                        v += noiseGain * (0.0002 * max(v, 0) + 0.0004 * 0.0004).squareRoot() * noise[iy * W + ix]
                         d[iy * W + ix] = Float16(Float(min(1, v)))
                     }
                 }
@@ -348,19 +479,26 @@ func runSimulate(_ args: [String]) throws {
         info.id = "sim-\(k)"; info.fileName = "sim-\(k).raw"; info.width = W; info.height = H
         inputs.append(StackInput(mosaic: mos, info: info))
     }
-    var settings = StackSettings()
-    settings.scale = 2
     settings.referenceIndex = 0
     settings.verify = !noVerify
     settings.removeMovingObjects = removeMoving
     let t = Date()
     let r = try StackPipeline().run(inputs, settings: settings) { _ in }
     let o = r.outputRect
+    // the scene is sampled at 2x the simulated camera; resample it to the output scale
     var gt = RGBImage(width: o.width, height: o.height)
+    let f = 2 / r.scale
     for y in 0..<o.height { for x in 0..<o.width { for c in 0..<3 {
-        gt.data[(y * o.width + x) * 3 + c] = scene.data[(min(scene.height - 1, o.y + y) * scene.width + min(scene.width - 1, o.x + x)) * 3 + c]
+        gt.data[(y * o.width + x) * 3 + c] = sampleScene((Double(o.x + x) + 0.5) * f, (Double(o.y + y) + 0.5) * f, c)
     } } }
-    let base = Demosaic.render(inputs[0].mosaic, scale: 2, rect: o)
+    let base = Demosaic.render(inputs[0].mosaic, scale: r.scale, rect: o)
+    if let dir = dump {
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, img) in [("truth", gt), ("single", base), ("merged", r.image)] {
+            let d = img.data.withUnsafeBufferPointer { Data(buffer: $0) }
+            try d.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name)_\(img.width)x\(img.height).f32"))
+        }
+    }
     print(String(format: "Merged %d frames in %.1f s → %d×%d · PSNR %.2f dB vs single frame upscaled %.2f dB · quality %d",
                  r.mergedFrameCount, Date().timeIntervalSince(t), o.width, o.height, Synthetic.psnr(r.image, gt), Synthetic.psnr(base, gt), r.quality.score))
     for (k, v) in r.timings.sorted(by: { $0.value > $1.value }).prefix(6) { print(String(format: "  %@ %.2f s", k, v)) }

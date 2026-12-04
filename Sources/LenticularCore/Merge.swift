@@ -9,6 +9,8 @@ public struct MergeFrame: Sendable {
     public var flow: FlowField
     /// Exposure multiplier applied to this frame's samples.
     public var gain: Float
+    /// Smooth brightness correction on the reference grid (moving vignetting, light changes).
+    public var localGain: GainField? = nil
     /// Trust per reference-proxy pixel, 0...255 (robustness × local sharpness).
     public var robustness: [UInt8]
     public var isReference: Bool
@@ -109,6 +111,7 @@ public enum CPUMerge {
             let fx = 2 * Q.x, fy = 2 * Q.y                     // frame raw coordinates
             let m = f.mosaic
             if fx < 0 || fy < 0 || fx >= Double(m.width) || fy >= Double(m.height) { continue }
+            let gain = f.gain * (f.localGain?.value(P.x, P.y) ?? 1)
             // precision in this frame's orientation: Mᵀ P M with M = reference <- frame
             let (a, b, c, dd) = transforms[k]
             let t11 = pxx * a + pxy * c, t12 = pxx * b + pxy * dd
@@ -129,7 +132,7 @@ public enum CPUMerge {
                     let dist2 = max(0, fxx * ddx * ddx + 2 * fxy * ddx * ddy + fyy * ddy * ddy)
                     let w = r * exp(-0.5 * dist2)
                     if w < 1e-7 { continue }
-                    let v = m.value(ix, iy) * f.gain
+                    let v = m.value(ix, iy) * gain
                     switch m.cfa.color(ix, iy) {
                     case 0: num.0 += w * v; den.0 += w
                     case 1: num.1 += w * v; den.1 += w

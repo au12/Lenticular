@@ -52,6 +52,26 @@ public enum AspectChoice: String, CaseIterable, Identifiable, Codable, Sendable 
     }
 }
 
+/// Capture sharpening after the merge.
+public enum SharpenChoice: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off, natural, crisp
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .off: return "Off"
+        case .natural: return "Natural"
+        case .crisp: return "Crisp"
+        }
+    }
+    public var strength: Float {
+        switch self {
+        case .off: return 0
+        case .natural: return 1
+        case .crisp: return 1.35
+        }
+    }
+}
+
 public enum OutputLocation: String, CaseIterable, Identifiable, Codable, Sendable {
     case nextToOriginals, folder
     public var id: String { rawValue }
@@ -72,6 +92,7 @@ public final class Preferences: ObservableObject {
     @Published public var dropBlurry: Bool { didSet { d.set(dropBlurry, forKey: "dropBlurry") } }
     @Published public var removeMoving: Bool { didSet { d.set(removeMoving, forKey: "removeMoving") } }
     @Published public var verify: Bool { didSet { d.set(verify, forKey: "verify") } }
+    @Published public var sharpen: SharpenChoice { didSet { d.set(sharpen.rawValue, forKey: "sharpen") } }
     @Published public var openAfter: Bool { didSet { d.set(openAfter, forKey: "openAfter") } }
     @Published public var openWithApp: String { didSet { d.set(openWithApp, forKey: "openWithApp") } }
     @Published public var playSound: Bool { didSet { d.set(playSound, forKey: "playSound") } }
@@ -88,6 +109,7 @@ public final class Preferences: ObservableObject {
         dropBlurry = d.object(forKey: "dropBlurry") as? Bool ?? true
         removeMoving = d.object(forKey: "removeMoving") as? Bool ?? false
         verify = d.object(forKey: "verify") as? Bool ?? true
+        sharpen = SharpenChoice(rawValue: d.string(forKey: "sharpen") ?? "") ?? .natural
         openAfter = d.object(forKey: "openAfter") as? Bool ?? false
         openWithApp = d.string(forKey: "openWithApp") ?? ""
         playSound = d.object(forKey: "playSound") as? Bool ?? true

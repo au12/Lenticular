@@ -90,9 +90,33 @@ public final class MetalMergeEngine: MergeEngine {
         var robust = [UInt8]()
         robust.reserveCapacity(frames.count * pw * ph)
         for f in frames { robust += f.robustness }
-        var flows = [Float]()
-        flows.reserveCapacity(frames.count * flow0.dx.count * 2)
-        for f in frames { for i in 0..<f.flow.dx.count { flows.append(f.flow.dx[i]); flows.append(f.flow.dy[i]) } }
+        // flows: interleaved dx, dy per cell, written straight into the GPU buffer (dense fields are big)
+        let cells = flow0.dx.count
+        let flowBytes = max(16, frames.count * cells * 2 * MemoryLayout<Float>.stride)
+        guard flowBytes <= device.maxBufferLength, let flowBuf = device.makeBuffer(length: flowBytes, options: .storageModeShared) else {
+            throw GPUError.buffer("flow (\(flowBytes / 1_048_576) MB)")
+        }
+        let flowPtr = flowBuf.contents().bindMemory(to: Float.self, capacity: frames.count * cells * 2)
+        for (k, f) in frames.enumerated() {
+            let base = flowPtr + k * cells * 2
+            f.flow.dx.withUnsafeBufferPointer { dx in
+                f.flow.dy.withUnsafeBufferPointer { dy in
+                    for i in 0..<cells { base[2 * i] = dx[i]; base[2 * i + 1] = dy[i] }
+                }
+            }
+        }
+        // brightness corrections: one grid per frame (ones where there's none), all the same size
+        let unitGain = GainField.unit(proxyWidth: pw, proxyHeight: ph)
+        var gainValues = [Float]()
+        gainValues.reserveCapacity(frames.count * unitGain.values.count)
+        for f in frames {
+            if let g = f.localGain, g.gridWidth == unitGain.gridWidth, g.gridHeight == unitGain.gridHeight, g.cell == unitGain.cell {
+                gainValues += g.values
+            } else {
+                if f.localGain != nil { throw GPUError.unsupported("brightness grids differ in size") }
+                gainValues += unitGain.values
+            }
+        }
         var records = [UInt32]()
         for (i, f) in frames.enumerated() {
             let t = f.precisionTransform(proxyWidth: pw, proxyHeight: ph)
@@ -103,7 +127,8 @@ public final class MetalMergeEngine: MergeEngine {
             records.append(UInt32(i * mw * mh))
             records.append(UInt32(i * pw * ph))
             records.append(UInt32(i * flow0.dx.count))
-            records.append(0); records.append(0)
+            records.append(UInt32(i * unitGain.values.count))
+            records.append(0)
         }
         let prec = precision.xx + precision.yy + precision.xy
         var defectWords: [UInt32] = [0]
@@ -121,10 +146,10 @@ public final class MetalMergeEngine: MergeEngine {
             return buf
         }
         let robustBuf = try buffer(robust, "trust")
-        let flowBuf = try buffer(flows, "flow")
         let frameBuf = try buffer(records, "frames")
         let precBuf = try buffer(prec, "precision")
         let defectBuf = try buffer(defectWords, "defects")
+        let gainBuf = try buffer(gainValues, "brightness")
         let cfa = ref.cfa.colors.map { UInt32($0) }
 
         // render each rect in tiles (short command buffers keep the display responsive)
@@ -149,6 +174,7 @@ public final class MetalMergeEngine: MergeEngine {
                         Float(settings.scale).bitPattern, settings.frameThreshold.bitPattern, settings.referenceBoost.bitPattern,
                         defects.map { $0.count > 0 ? 1 : 0 } ?? 0,
                         cfa[0], cfa[1], cfa[2], cfa[3],
+                        UInt32(unitGain.gridWidth), UInt32(unitGain.gridHeight), unitGain.cell.bitPattern,
                     ]
                     guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
                         throw GPUError.commandBuffer("could not create a command buffer")
@@ -162,6 +188,7 @@ public final class MetalMergeEngine: MergeEngine {
                     enc.setBuffer(defectBuf, offset: 0, index: 5)
                     params.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 6) }
                     enc.setBuffer(outBuf, offset: 0, index: 7)
+                    enc.setBuffer(gainBuf, offset: 0, index: 8)
                     let tg = MTLSize(width: 16, height: 16, depth: 1)
                     enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: tg)
                     enc.endEncoding()
@@ -203,6 +230,10 @@ public final class MetalMergeEngine: MergeEngine {
                                      flow: k == 0 ? FlowField.zero(proxyWidth: pw, proxyHeight: ph) : flow,
                                      gain: k == 2 ? 1.05 : 1, robustness: rob, isReference: k == 0))
         }
+        // one frame with a brightness correction, so that path is checked too
+        var g = GainField.unit(proxyWidth: pw, proxyHeight: ph)
+        for i in 0..<g.values.count { g.values[i] = 0.9 + 0.2 * Float(i % 7) / 6 }
+        frames[3].localGain = g
         let precision = PrecisionMap(reference: burst.mosaics[0], parameters: .forSNR(16), noiseSigma: burst.mosaics[0].sqrtNoiseSigma())
         var settings = MergeSettings()
         settings.scale = 2
@@ -243,6 +274,8 @@ public final class MetalMergeEngine: MergeEngine {
         float scale, frameThreshold, referenceBoost;
         uint hasDefects;
         uint cfa0, cfa1, cfa2, cfa3;
+        uint gainGridWidth, gainGridHeight;
+        float gainCell;
     };
 
     struct FrameGPU {
@@ -253,9 +286,21 @@ public final class MetalMergeEngine: MergeEngine {
         uint mosaicOffset;
         uint robustOffset;
         uint flowOffset;
-        uint pad0;
+        uint gainOffset;
         uint pad1;
     };
+
+    static float gainAt(device const float* g, constant Params& p, float2 P) {
+        float gx = P.x / p.gainCell - 0.5f, gy = P.y / p.gainCell - 0.5f;
+        float cx = clamp(gx, 0.0f, float(p.gainGridWidth - 1)), cy = clamp(gy, 0.0f, float(p.gainGridHeight - 1));
+        int x0 = int(cx), y0 = int(cy);
+        int x1 = min(x0 + 1, int(p.gainGridWidth) - 1), y1 = min(y0 + 1, int(p.gainGridHeight) - 1);
+        float ax = cx - float(x0), ay = cy - float(y0);
+        uint gw = p.gainGridWidth;
+        float a = g[uint(y0) * gw + uint(x0)], b = g[uint(y0) * gw + uint(x1)];
+        float c = g[uint(y1) * gw + uint(x0)], d = g[uint(y1) * gw + uint(x1)];
+        return (a + (b - a) * ax) * (1.0f - ay) + (c + (d - c) * ax) * ay;
+    }
 
     static float2 flowAt(device const float2* fl, constant Params& p, float2 P) {
         float gx = P.x / float(p.flowTile) - 0.5f, gy = P.y / float(p.flowTile) - 0.5f;
@@ -277,6 +322,7 @@ public final class MetalMergeEngine: MergeEngine {
                                 device const uint* defects [[buffer(5)]],
                                 constant Params& p [[buffer(6)]],
                                 device float* out [[buffer(7)]],
+                                device const float* gains [[buffer(8)]],
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= p.rectWidth || gid.y >= p.rectHeight) return;
         float X = (float(gid.x + p.rectX) + 0.5f) / p.scale;
@@ -303,6 +349,7 @@ public final class MetalMergeEngine: MergeEngine {
             float qyf = (f.h[3] * ax + f.h[4] * ay + f.h[5]) / w;
             float fx = 2.0f * qxf, fy = 2.0f * qyf;
             if (fx < 0.0f || fy < 0.0f || fx >= float(p.mosaicWidth) || fy >= float(p.mosaicHeight)) continue;
+            float gain = f.gain * gainAt(gains + f.gainOffset, p, P);
             float a = f.pt[0], b = f.pt[1], c = f.pt[2], dd = f.pt[3];
             float t11 = pxx * a + pxy * c, t12 = pxx * b + pxy * dd;
             float t21 = pxy * a + pyy * c, t22 = pxy * b + pyy * dd;
@@ -323,7 +370,7 @@ public final class MetalMergeEngine: MergeEngine {
                     float dist2 = max(0.0f, fxx * ddx * ddx + 2.0f * fxy * ddx * ddy + fyy * ddy * ddy);
                     float wt = r * exp(-0.5f * dist2);
                     if (wt < 1e-7f) continue;
-                    float v = float(mosaics[f.mosaicOffset + pix]) * f.gain;
+                    float v = float(mosaics[f.mosaicOffset + pix]) * gain;
                     uint col = cfa[(uint(iy) & 1u) * 2u + (uint(ix) & 1u)];
                     if (col == 0u) { num.x += wt * v; den.x += wt; }
                     else if (col == 1u) { num.y += wt * v; den.y += wt; }

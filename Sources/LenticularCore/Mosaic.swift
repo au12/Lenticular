@@ -72,6 +72,39 @@ public struct Mosaic: Sendable {
     public var proxyWidth: Int { width / 2 }
     public var proxyHeight: Int { height / 2 }
 
+    /// The proxy built from quads that start one raw pixel right and down (it samples the scene
+    /// half a proxy pixel away). Where the scene is well sampled, it is the proxy shifted by half a
+    /// pixel; where they disagree, the proxy carries aliases (or colour fringes) that move unlike the scene.
+    public func shiftedProxy(whiteBalance wb: [Float], gain: Float = 1) -> Plane {
+        let w = proxyWidth, h = proxyHeight
+        var out = Plane(width: w, height: h)
+        let wR = wb.count > 0 ? wb[0] : 1, wB = wb.count > 2 ? wb[2] : 1
+        let norm = gain / (wR + 2 + wB)
+        let W = width, H = height
+        var weights = [Float](repeating: 1, count: 4)
+        for k in 0..<4 {
+            let c = cfa.color(1 + k % 2, 1 + k / 2)
+            weights[k] = c == 0 ? wR : (c == 2 ? wB : 1)
+        }
+        data.withUnsafeBufferPointer { src in
+            out.data.withUnsafeMutableBufferPointer { dst in
+                let s = src.baseAddress!, d = dst.baseAddress!
+                Parallel.bands(h) { rows in
+                    for y in rows {
+                        let y0 = min(2 * y + 1, H - 1), y1 = min(2 * y + 2, H - 1)
+                        for x in 0..<w {
+                            let x0 = min(2 * x + 1, W - 1), x1 = min(2 * x + 2, W - 1)
+                            let v = (Float(s[y0 * W + x0]) * weights[0] + Float(s[y0 * W + x1]) * weights[1]
+                                   + Float(s[y1 * W + x0]) * weights[2] + Float(s[y1 * W + x1]) * weights[3]) * norm
+                            d[y * w + x] = v > 0 ? v.squareRoot() : 0
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /// Half-resolution grey image: one value per 2×2 quad, white-balanced and square-rooted.
     /// The square root roughly equalises shot noise, so thresholds work at every brightness.
     public func proxy(whiteBalance wb: [Float], gain: Float = 1) -> Plane {

@@ -15,6 +15,9 @@ final class PipelineTests: XCTestCase {
         var settings = StackSettings()
         settings.scale = scale
         settings.referenceIndex = reference
+        // the ground truth integrates each reference pixel's footprint, so it is as soft as an
+        // unsharpened merge should be; capture sharpening is checked on its own
+        settings.sharpen = 0
         let r = try StackPipeline().run(inputs(burst), settings: settings)
         let gt = Synthetic.groundTruth(spec: spec, scale: r.scale, rect: r.outputRect, toScene: burst.truth[r.referenceIndex].inverse ?? .identity, frame: r.referenceIndex)
         let base = Synthetic.baseline(burst.mosaics[r.referenceIndex], scale: r.scale, rect: r.outputRect)
@@ -152,5 +155,68 @@ final class GeometryTests: XCTestCase {
         }
         let groups = Bursts.group([frame(1, 0), frame(2, 0.2), frame(3, 0.4), frame(4, 10), frame(5, 10.1), frame(6, 10.3)])
         XCTAssertEqual(groups.map { $0.frames.count }, [3, 3])
+    }
+
+    /// A handheld series with a pause in the middle (the photographer re-braced) stays one burst;
+    /// a new subject, a re-metered exposure or a long pause starts another.
+    func testBurstGroupingAcrossPauses() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        func frame(_ i: Int, _ dt: Double, shutter: Double = 1.0 / 1600) -> FrameInfo {
+            var f = FrameInfo(id: "\(i)", fileName: "_MG_\(1850 + i).CR3")
+            f.model = "Canon EOS M6 Mark II"; f.width = 6960; f.height = 4640; f.captureTime = t0.addingTimeInterval(dt)
+            f.exposureTime = shutter; f.fNumber = 4; f.iso = 100; f.focalLength = 22
+            return f
+        }
+        // the reported series: seven frames, a 3.3 s pause, three more (no fingerprints available)
+        let times = [0, 0.37, 1.21, 1.50, 3.27, 3.55, 3.90, 7.16, 8.68, 8.92]
+        let series = times.enumerated().map { frame($0.offset, $0.element) }
+        XCTAssertEqual(Bursts.group(series).map { $0.frames.count }, [10])
+        // re-metered by more than a stop after the pause: a new burst
+        var remetered = series
+        for k in 7..<10 { remetered[k].exposureTime = 1.0 / 200 }
+        XCTAssertEqual(Bursts.group(remetered).map { $0.frames.count }, [7, 3])
+
+        // fingerprints: the same view, nudged by the hand, bridges a longer pause; another view doesn't
+        var rng = SplitMix64(seed: 3)
+        func scene(_ seed: UInt64) -> [Float] {
+            var r = SplitMix64(seed: seed)
+            var p = [Float](repeating: 0, count: SceneSignature.width * SceneSignature.height)
+            for _ in 0..<12 {     // a few soft blobs
+                let cx = r.nextDouble() * 48, cy = r.nextDouble() * 32, rad = 3 + r.nextDouble() * 8, v = Float(r.nextDouble())
+                for y in 0..<32 { for x in 0..<48 {
+                    let d2 = (Double(x) - cx) * (Double(x) - cx) + (Double(y) - cy) * (Double(y) - cy)
+                    p[y * 48 + x] += v * Float(exp(-d2 / (rad * rad)))
+                } }
+            }
+            return p
+        }
+        let a = scene(1), b = scene(2)
+        func shifted(_ p: [Float], _ dx: Int, _ dy: Int) -> SceneSignature {
+            var o = [Float](repeating: 0, count: p.count)
+            for y in 0..<32 { for x in 0..<48 {
+                let sx = min(max(x - dx, 0), 47), sy = min(max(y - dy, 0), 31)
+                o[y * 48 + x] = p[sy * 48 + sx] + Float(rng.gaussian() * 0.01)
+            } }
+            return SceneSignature(pixels: o)
+        }
+        let same = shifted(a, 2, -1), other = SceneSignature(pixels: b)
+        XCTAssertGreaterThan(SceneSignature(pixels: a).similarity(same), 0.9)
+        XCTAssertLessThan(SceneSignature(pixels: a).similarity(other), 0.6)
+
+        let f = [frame(0, 0), frame(1, 0.4), frame(2, 0.8), frame(3, 15), frame(4, 15.4), frame(5, 15.8)]
+        var sig = [String: SceneSignature]()
+        for k in 0..<3 { sig["\(k)"] = shifted(a, k, 0) }
+        for k in 3..<6 { sig["\(k)"] = shifted(a, 3 - k, 1) }
+        XCTAssertEqual(Bursts.group(f, signatures: sig).map { $0.frames.count }, [6], "same view after a 14 s pause")
+        for k in 3..<6 { sig["\(k)"] = shifted(b, 0, 0) }
+        XCTAssertEqual(Bursts.group(f, signatures: sig).map { $0.frames.count }, [3, 3], "another view after the pause")
+        // a long pause splits even the same view; the user can still merge them by hand
+        let late = [frame(0, 0), frame(1, 0.4), frame(2, 0.8), frame(3, 95), frame(4, 95.4), frame(5, 95.8)]
+        for k in 3..<6 { sig["\(k)"] = shifted(a, 0, 0) }
+        XCTAssertEqual(Bursts.group(late, signatures: sig).map { $0.frames.count }, [3, 3])
+        XCTAssertNil(Bursts.mergeProblem(late))
+        var other6 = late
+        other6[4].model = "Canon EOS R6"
+        XCTAssertNotNil(Bursts.mergeProblem(other6))
     }
 }

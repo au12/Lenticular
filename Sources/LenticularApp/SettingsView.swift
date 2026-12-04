@@ -80,6 +80,7 @@ struct OutputSettings: View {
             Section("Defaults") {
                 Picker("Resolution", selection: $prefs.scale) { ForEach(ScaleChoice.allCases) { Text($0.title).tag($0) } }
                 Picker("Crop", selection: $prefs.aspect) { ForEach(AspectChoice.allCases) { Text($0.title).tag($0) } }
+                Picker("Sharpening", selection: $prefs.sharpen) { ForEach(SharpenChoice.allCases) { Text($0.title).tag($0) } }
                 Picker("Save to", selection: $prefs.outputLocation) {
                     Text("Next to the originals").tag(OutputLocation.nextToOriginals)
                     Text("A folder").tag(OutputLocation.folder)

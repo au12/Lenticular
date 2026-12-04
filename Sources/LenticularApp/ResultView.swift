@@ -14,14 +14,48 @@ struct ResultView: View {
     @State private var loupePoint: CGPoint? = nil
     @State private var loupeImages: (CGImage?, CGImage?) = (nil, nil)
     @State private var celebrateFrom = Date()
+    /// 0: whole image; 1: 100%; 2: 200% (single frame and merge side by side at actual pixels).
+    @State private var zoom = 0
+    @State private var zoomImages: (CGImage?, CGImage?) = (nil, nil)
+    @State private var compareSize: CGSize = .zero
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         HStack(spacing: 0) {
             ZStack {
-                CompareView(before: result.before, after: result.merged, trust: prefs.showTrust ? result.trust : nil,
-                            split: $split, loupePoint: $loupePoint)
-                    .padding(18)
+                Group {
+                    if zoom == 0 {
+                        CompareView(before: result.before, after: result.merged, trust: prefs.showTrust ? result.trust : nil,
+                                    split: $split, loupePoint: $loupePoint,
+                                    onDoubleClick: { p in loupePoint = p; if result.hasFullImage { setZoom(1) } })
+                    } else {
+                        ZoomCompareView(before: zoomImages.1, after: zoomImages.0, split: $split,
+                                        onPan: pan, onDoubleClick: { setZoom(0) })
+                    }
+                }
+                .padding(18)
+                .background(GeometryReader { g in
+                    Color.clear
+                        .onAppear { compareSize = g.size }
+                        .onChange(of: g.size) { compareSize = $0; refreshZoom() }
+                })
                 Confetti(start: celebrateFrom).allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+                Picker("Zoom", selection: Binding(get: { zoom }, set: { setZoom($0) })) {
+                    Text("Fit").tag(0)
+                    Text("100%").tag(1)
+                    Text("200%").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 210)
+                .disabled(!result.hasFullImage)
+                .help(result.hasFullImage ? "Compare at actual pixels; drag to move around, double-click to go back"
+                                          : "Actual-pixel views are kept for the latest merge only")
+                .padding(8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 26)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
@@ -35,10 +69,99 @@ struct ResultView: View {
                 let images = r.loupe(u: Double(p.x), v: Double(p.y), size: 320)
                 await MainActor.run { loupeImages = images }
             }
+            refreshZoom()
         }
         .onAppear {
             celebrateFrom = Date()
             if loupePoint == nil { loupePoint = job.preferredLoupe ?? result.bestLoupePoint }
+        }
+    }
+
+    func setZoom(_ z: Int) {
+        guard z != zoom else { return }
+        if z > 0 && zoom == 0 { zoomImages = (nil, nil) }
+        zoom = z
+        refreshZoom()
+    }
+
+    /// Actual-pixel crops filling the compare area, around the loupe point.
+    func refreshZoom() {
+        guard zoom > 0, let p = loupePoint, compareSize.width > 40, compareSize.height > 40 else { return }
+        let f = CGFloat(zoom)
+        let w = Int((compareSize.width - 36) * displayScale / f), h = Int((compareSize.height - 36) * displayScale / f)
+        let r = result
+        Task.detached(priority: .userInitiated) {
+            let images = r.loupe(u: Double(p.x), v: Double(p.y), width: w, height: h)
+            await MainActor.run { if zoom > 0 { zoomImages = images } }
+        }
+    }
+
+    /// Dragging the zoomed view moves the loupe point the other way (the picture follows the hand).
+    func pan(_ t: CGSize) {
+        guard let p = loupePoint else { return }
+        let (dw, dh) = result.displaySize
+        let f = CGFloat(zoom == 0 ? 1 : zoom)
+        let du = -t.width * displayScale / f / CGFloat(max(1, dw))
+        let dv = -t.height * displayScale / f / CGFloat(max(1, dh))
+        loupePoint = CGPoint(x: min(1, max(0, p.x + du)), y: min(1, max(0, p.y + dv)))
+    }
+}
+
+/// Single frame and merge at actual pixels, with the same divider; drag to pan.
+struct ZoomCompareView: View {
+    let before: CGImage?
+    let after: CGImage?
+    @Binding var split: Double
+    var onPan: (CGSize) -> Void
+    var onDoubleClick: () -> Void
+    @State private var drag: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { g in
+            let size = g.size
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(.black.opacity(0.35))
+                if let b = before, let a = after {
+                    ZStack(alignment: .topLeading) {
+                        Image(decorative: b, scale: 1).resizable().interpolation(.none)
+                            .frame(width: size.width, height: size.height)
+                        Image(decorative: a, scale: 1).resizable().interpolation(.none)
+                            .frame(width: size.width, height: size.height)
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(width: size.width * (1 - split)).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                    }
+                    .offset(drag)
+                } else {
+                    ProgressView().controlSize(.large).frame(width: size.width, height: size.height)
+                }
+                Rectangle().fill(.white).frame(width: 2, height: size.height)
+                    .shadow(color: .black.opacity(0.5), radius: 3)
+                    .offset(x: size.width * split - 1)
+                Circle().fill(.white).frame(width: 30, height: 30)
+                    .overlay(Image(systemName: "arrow.left.and.right").font(.caption.weight(.bold)).foregroundStyle(.black))
+                    .shadow(radius: 4)
+                    .offset(x: size.width * split - 15, y: size.height / 2 - 15)
+                    .highPriorityGesture(DragGesture().onChanged { v in
+                        split = min(0.98, max(0.02, v.location.x / size.width))
+                    })
+                Text("Single frame").font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
+                    .offset(x: 10, y: 10)
+                Text("Lenticular").font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Theme.accent, in: Capsule()).foregroundStyle(.white)
+                    .offset(x: size.width - 90, y: 10)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { onDoubleClick() }
+            .gesture(DragGesture(minimumDistance: 3)
+                .onChanged { drag = $0.translation }
+                .onEnded { v in
+                    onPan(v.translation)          // the offset stays until the new crop arrives
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { drag = .zero }
+                })
+            .onChange(of: after.map { ObjectIdentifier($0) }) { _ in drag = .zero }
         }
     }
 }
@@ -50,6 +173,7 @@ struct CompareView: View {
     let trust: CGImage?
     @Binding var split: Double
     @Binding var loupePoint: CGPoint?
+    var onDoubleClick: ((CGPoint) -> Void)? = nil
 
     var body: some View {
         GeometryReader { g in
@@ -96,6 +220,10 @@ struct CompareView: View {
                 }
             }
             .contentShape(Rectangle())
+            .onTapGesture(count: 2, coordinateSpace: .local) { loc in
+                guard fit.contains(loc) else { return }
+                onDoubleClick?(CGPoint(x: (loc.x - fit.minX) / fit.width, y: (loc.y - fit.minY) / fit.height))
+            }
             .onTapGesture(coordinateSpace: .local) { loc in
                 guard fit.contains(loc) else { return }
                 loupePoint = CGPoint(x: (loc.x - fit.minX) / fit.width, y: (loc.y - fit.minY) / fit.height)
@@ -177,7 +305,8 @@ struct ReportPanel: View {
                     }
                     if result.hasFullImage {
                         HStack(spacing: 8) {
-                            LoupeTile(image: loupe.0 == nil ? nil : loupe.1, label: "Single frame")
+                            LoupeTile(image: loupe.0 == nil ? nil : loupe.1,
+                                      label: result.stack.sharpening == nil ? "Single frame" : "Single frame, same sharpening")
                             LoupeTile(image: loupe.0, label: "Lenticular")
                         }
                     } else {

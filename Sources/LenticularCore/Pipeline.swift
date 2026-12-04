@@ -74,6 +74,18 @@ public struct StackSettings: Codable, Sendable, Equatable {
     public var maxFrames: Int? = 30
     /// Median on the colour differences after merging (removes moiré colour in fine repeating detail).
     public var suppressFalseColor = true
+    /// Residual motion below this (proxy pixels) is treated as measurement noise. 0 keeps every correction.
+    public var flowDeadband: Float = 0.25
+    /// Dense (per-pixel) refinement of the residual motion after the tile flow.
+    public var denseAlignment = true
+    /// Even out brightness that differs smoothly between frames (vignetting that moved with the
+    /// camera, light that changed during the burst).
+    public var evenBrightness = true
+    /// Kernel parameters instead of the ones picked from the burst's SNR (testing).
+    public var kernel: KernelParameters? = nil
+    /// Capture sharpening after the merge: 0 off, 1 natural (undoes what the merge itself blurs),
+    /// up to 1.5 for crisper output.
+    public var sharpen: Float = 1
     public init() {}
 }
 
@@ -109,6 +121,9 @@ public struct FrameReport: Codable, Sendable, Identifiable {
     public var shift: Double = 0           // raw pixels from the reference
     public var rotation: Double = 0        // degrees
     public var flowRMS: Double = 0         // raw pixels of residual motion fixed locally
+    /// Smallest and largest brightness correction applied (1 = none).
+    public var brightnessMin: Double = 1
+    public var brightnessMax: Double = 1
     public var trust: Double = 0           // mean robustness
     public var repairedTiles: Int = 0
 }
@@ -140,6 +155,8 @@ public struct StackResult: Sendable {
     /// Reference proxy -> frame proxy, and the residual flow, for every merged frame (by input index).
     public var transforms: [Int: Mat3] = [:]
     public var flows: [Int: FlowField] = [:]
+    /// Capture sharpening applied to `image` (the same goes on any before/after comparison).
+    public var sharpening: CaptureSharpen.Parameters? = nil
 }
 
 public struct StackInput: Sendable {
@@ -411,12 +428,26 @@ public final class StackPipeline {
         }
 
         // ---------------------------------------------------------------- local flow (parallax fixer) and sharpness tiles
-        let flowRef = FlowReference(proxy: proxies[ref]!)
+        let flowRef = FlowReference(proxy: proxies[ref]!,
+                                    shifted: settings.denseAlignment ? inputs[ref].mosaic.shiftedProxy(whiteBalance: wb) : nil)
         var flows = [Int: FlowField]()
         let sharpTile = 64
         let stw = max(1, (pw + sharpTile - 1) / sharpTile), sth = max(1, (ph + sharpTile - 1) / sharpTile)
         var tileEnergy = [Int: [Float]]()
         var warpedLuma = [Int: [Float16]]()
+        var localGains = [Int: GainField]()
+        // Dense refinement after the tile flow, unless the burst is being cleaned of passers-by
+        // (that mode uses the global alignment alone).
+        var dense: DenseAlign.Options? = nil
+        if settings.denseAlignment && !settings.removeMovingObjects {
+            var o = DenseAlign.Options()
+            o.cell = DenseAlign.Options.cell(frames: active.count, proxyWidth: pw, proxyHeight: ph)
+            dense = o
+        }
+        let flowCell = dense?.cell ?? 16
+        // The tile flow keeps its deadband: where the dense pass finds no evidence (flat or aliased
+        // patches), a zero there is the safer answer than the tile flow's noise.
+        let deadband = settings.flowDeadband
         try stage("flow") {
             for (n, k) in active.enumerated() {
                 try check()
@@ -424,21 +455,34 @@ public final class StackPipeline {
                 let g = gains[k]!.squareRoot()
                 if abs(g - 1) > 1e-4 { for i in 0..<proxy.data.count { proxy.data[i] *= g } }
                 if k == ref {
-                    flows[k] = FlowField.zero(proxyWidth: pw, proxyHeight: ph)
+                    flows[k] = FlowField.zero(proxyWidth: pw, proxyHeight: ph, tileSize: flowCell)
                 } else {
                     let seed = flowSeed?(proxies[ref]!, proxy, H[k]!)
-                    var (hk, f) = LocalAlign.refine(reference: flowRef, frame: proxy, H: H[k]!, seed: seed)
+                    var (hk, f) = LocalAlign.refine(reference: flowRef, frame: proxy, H: H[k]!, seed: seed, deadband: deadband)
                     if f.maxMagnitude > 12 {
-                        (hk, f) = LocalAlign.refine(reference: flowRef, frame: proxy, H: hk, extraSearch: 6, seed: seed ?? f)
+                        (hk, f) = LocalAlign.refine(reference: flowRef, frame: proxy, H: hk, extraSearch: 6, seed: seed ?? f,
+                                                    deadband: deadband)
                     }
                     H[k] = hk
                     if settings.removeMovingObjects {
                         // Erasing mode: local flow would chase the passer-by and line it up across
                         // frames; only the global alignment is used, so whatever moves stays out.
-                        flows[k] = FlowField.zero(proxyWidth: pw, proxyHeight: ph)
+                        flows[k] = FlowField.zero(proxyWidth: pw, proxyHeight: ph, tileSize: flowCell)
                     } else {
+                        if let o = dense { f = DenseAlign.refine(reference: flowRef, frame: proxy, H: hk, initial: f, options: o) }
                         flows[k] = f
                         reports[k].flowRMS = f.rms * 2
+                    }
+                }
+                // brightness that moved with the camera (vignetting) or changed with the light
+                if k != ref && settings.evenBrightness {
+                    let warped = LocalAlign.warpWithFlow(proxy, H: H[k]!, flow: flows[k]!, width: pw, height: ph)
+                    if let g = GainField.estimate(reference: proxies[ref]!, warped: warped) {
+                        localGains[k] = g
+                        let r = g.range
+                        reports[k].brightnessMin = Double(r.min); reports[k].brightnessMax = Double(r.max)
+                        Diagnostics.event("brightness", ["frame": .string(inputs[k].info.fileName),
+                                                         "min": .double(Double(r.min)), "max": .double(Double(r.max))])
                     }
                 }
                 // sharpness per tile, measured in the reference's geometry
@@ -446,7 +490,15 @@ public final class StackPipeline {
                 // bias every frame against the reference), then looked up where each reference tile lands.
                 tileEnergy[k] = Self.tileEnergyInReference(proxy, H: k == ref ? .identity : H[k]!, tile: sharpTile, tilesX: stw, tilesY: sth)
                 if settings.removeMovingObjects {
-                    warpedLuma[k] = k == ref ? proxy.data.map { Float16($0) } : LocalAlign.warpWithFlow(proxy, H: H[k]!, flow: flows[k]!, width: pw, height: ph).data.map { Float16($0) }
+                    if k == ref {
+                        warpedLuma[k] = proxy.data.map { Float16($0) }
+                    } else {
+                        var wl = LocalAlign.warpWithFlow(proxy, H: H[k]!, flow: flows[k]!, width: pw, height: ph)
+                        if let g = localGains[k] {
+                            for y in 0..<ph { for x in 0..<pw { wl[x, y] *= g.value(Double(x) + 0.5, Double(y) + 0.5).squareRoot() } }
+                        }
+                        warpedLuma[k] = wl.data.map { Float16($0) }
+                    }
                 }
                 report(.flow, 0.32 + 0.22 * Double(n + 1) / Double(active.count), inputs[k].info.fileName)
             }
@@ -469,6 +521,7 @@ public final class StackPipeline {
                     map = [UInt8](repeating: 255, count: pw * ph)
                 } else {
                     map = Robustness.map(reference: refGuide, frame: inputs[k].mosaic, H: H[k]!, flow: flows[k]!, gain: gains[k]!,
+                                         localGain: localGains[k],
                                          noiseSigma: noiseSigma)
                 }
                 // fold in local sharpness: each region favours the frames that were sharp there
@@ -536,13 +589,17 @@ public final class StackPipeline {
 
         // ---------------------------------------------------------------- merge
         let snr = Self.snr(proxies[ref]!, noiseSigma: noiseSigma)
-        let kparams = KernelParameters.forSNR(snr)
+        let kparams = settings.kernel ?? KernelParameters.forSNR(snr)
+        Diagnostics.event("kernel", ["snr": .double(Double(snr)), "sigmaDetail": .double(Double(kparams.sigmaDetail)),
+                                     "kDenoise": .double(Double(kparams.kDenoise)), "dTh": .double(Double(kparams.dTh)), "dTr": .double(Double(kparams.dTr))])
         let precision = stage("precision") { PrecisionMap(reference: inputs[ref].mosaic, parameters: kparams, noiseSigma: noiseSigma) }
         let defects = stage("defects") { DefectMap.detect(active.map { inputs[$0].mosaic }) }
         if defects.count > 0 { Diagnostics.event("defects", ["count": .int(defects.count)]) }
         proxies.removeAll()
-        var mergeFrames = active.map { k in
-            MergeFrame(mosaic: inputs[k].mosaic, H: H[k]!, flow: flows[k]!, gain: gains[k]!, robustness: trust[k]!, isReference: k == ref)
+        var mergeFrames = active.map { k -> MergeFrame in
+            var f = MergeFrame(mosaic: inputs[k].mosaic, H: H[k]!, flow: flows[k]!, gain: gains[k]!, robustness: trust[k]!, isReference: k == ref)
+            f.localGain = localGains[k]
+            return f
         }
         var ms = MergeSettings()
         ms.scale = scale
@@ -573,6 +630,15 @@ public final class StackPipeline {
             report(.verifying, 0.97, "")
             stage("falsecolor") { FalseColor.suppress(&image) }
         }
+        var sharpening: CaptureSharpen.Parameters? = nil
+        if settings.sharpen > 0 {
+            let p = CaptureSharpen.Parameters.forMerge(scale: scale, strength: settings.sharpen)
+            report(.verifying, 0.98, "")
+            stage("sharpen") { CaptureSharpen.apply(&image, parameters: p, wb: wb, cancelled: { cancel.isCancelled }) }
+            try check()
+            sharpening = p
+            Diagnostics.event("sharpen", ["sigma": .double(Double(p.sigma)), "amount": .double(Double(p.amount))])
+        }
 
         // ---------------------------------------------------------------- report
         var trustMap = Plane(width: max(1, pw / 8), height: max(1, ph / 8))
@@ -590,7 +656,7 @@ public final class StackPipeline {
                            color: info.color, coverage: coverage, minimumFrames: minFrames, trustMap: trustMap,
                            alignmentRMSE: solved.rmse * 2, timings: timings, warnings: warnings, quality: quality,
                            engine: engine.name, referenceInfo: info, mergedFrameCount: active.count,
-                           transforms: H, flows: flows)
+                           transforms: H, flows: flows, sharpening: sharpening)
     }
 
     // MARK: verify and repair
@@ -654,7 +720,7 @@ public final class StackPipeline {
                                             let a = m.quadLinear(qx, qy, wb: w2), b = m.quadLinear(qx + 1, qy, wb: w2)
                                             let c = m.quadLinear(qx, qy + 1, wb: w2), dd = m.quadLinear(qx + 1, qy + 1, wb: w2)
                                             let lin = (a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + dd * ax) * ay
-                                            let v = lin * 4 * norm * fr.gain
+                                            let v = lin * 4 * norm * fr.gain * (fr.localGain?.value(Double(x) + 0.5, Double(y) + 0.5) ?? 1)
                                             let lf = v > 0 ? v.squareRoot() : 0
                                             let diff = lm - lf
                                             s += diff * diff; n += 1
@@ -918,6 +984,10 @@ public final class StackPipeline {
         if scale > advice.recommended + 0.01 { score -= 10; details.append(String(format: "%.1fx is beyond what this burst supports (advisor suggests %.1fx).", scale, advice.recommended)) }
         let repaired = reports.reduce(0) { $0 + $1.repairedTiles }
         if repaired > 0 { details.append("Verify pass repaired \(repaired) tile\(repaired == 1 ? "" : "s").") }
+        let evened = active.map { i in max(abs(1 - reports[i].brightnessMin), abs(reports[i].brightnessMax - 1)) }.max() ?? 0
+        if evened > 0.03 {
+            details.append(String(format: "Evened out brightness that moved with the camera (lens vignetting) by up to %.0f%%.", evened * 100))
+        }
         details.append(contentsOf: advice.notes)
         details.append(contentsOf: warnings)
         let s = Int(max(5, min(100, score)).rounded())

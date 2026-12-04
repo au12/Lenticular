@@ -54,18 +54,36 @@ public final class JobResult: @unchecked Sendable {
     /// Whether 100% crops are still available (the pixels of older merges are released).
     public var hasFullImage: Bool { lock.lock(); defer { lock.unlock() }; return full != nil }
 
+    /// The merged image's size as displayed (after the camera's orientation).
+    public var displaySize: (width: Int, height: Int) { orientation >= 5 ? (height, width) : (width, height) }
+
     /// 100% crops of the merge and of the reference frame around a normalised display point.
     public func loupe(u: Double, v: Double, size: Int) -> (merged: CGImage?, before: CGImage?) {
+        loupe(u: u, v: v, width: size, height: size)
+    }
+
+    /// 100% crops of `width` × `height` display pixels around a normalised display point.
+    public func loupe(u: Double, v: Double, width dw: Int, height dh: Int) -> (merged: CGImage?, before: CGImage?) {
         lock.lock()
         defer { lock.unlock() }
         guard let img = full, let mosaic = referenceMosaic else { return (nil, nil) }
         let (su, sv) = Imaging.sensorPoint(u, v, orientation: orientation)
-        let w = min(size, img.width), h = min(size, img.height)
+        let sw = orientation >= 5 ? dh : dw, sh = orientation >= 5 ? dw : dh
+        let w = max(1, min(sw, img.width)), h = max(1, min(sh, img.height))
         let cx = Int(su * Double(img.width)) - w / 2, cy = Int(sv * Double(img.height)) - h / 2
         let r = PixelRect(x: max(0, min(img.width - w, cx)), y: max(0, min(img.height - h, cy)), width: w, height: h)
         let crop = img.cropped(r)
         let o = stack.outputRect
-        let ref = Demosaic.render(mosaic, scale: stack.scale, rect: PixelRect(x: o.x + r.x, y: o.y + r.y, width: w, height: h))
+        let ref: RGBImage
+        if let sp = stack.sharpening {
+            // the single frame gets the same capture sharpening, so the comparison is like for like
+            let m = 24
+            var b = Demosaic.render(mosaic, scale: stack.scale, rect: PixelRect(x: o.x + r.x - m, y: o.y + r.y - m, width: w + 2 * m, height: h + 2 * m))
+            CaptureSharpen.apply(&b, parameters: sp, wb: stack.color.whiteBalance)
+            ref = b.cropped(PixelRect(x: m, y: m, width: w, height: h))
+        } else {
+            ref = Demosaic.render(mosaic, scale: stack.scale, rect: PixelRect(x: o.x + r.x, y: o.y + r.y, width: w, height: h))
+        }
         return (Imaging.render(crop, color: stack.color, exposure: exposure, orientation: orientation),
                 Imaging.render(ref, color: stack.color, exposure: exposure, orientation: orientation))
     }

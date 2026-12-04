@@ -80,6 +80,7 @@ struct BurstView: View {
 
 struct Filmstrip: View {
     @ObservedObject var burst: BurstItem
+    @EnvironmentObject var model: AppModel
 
     var body: some View {
         Card(padding: 12) {
@@ -99,6 +100,8 @@ struct Filmstrip: View {
                                     Button("Choose Reference Automatically") { burst.referenceID = nil }
                                     Divider()
                                     Button(f.included ? "Leave Out" : "Include") { burst.toggle(f) }
+                                    Button("Split Burst Before This Frame") { withAnimation { model.split(burst, at: f.id) } }
+                                        .disabled(burst.frames.first?.id == f.id || burst.isRunning)
                                     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([f.url]) }
                                 }
                         }
@@ -169,6 +172,16 @@ struct OptionsCard: View {
                     .pickerStyle(.segmented).labelsHidden()
                     Text(prefs.scale == .auto ? "Lenticular measures how much your hand moved and picks the highest scale the burst supports." :
                          "2× is the practical ceiling for handheld super-resolution; beyond what a burst supports you get size, not detail.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sharpening").font(.subheadline).foregroundStyle(.secondary)
+                    Picker("Sharpening", selection: $prefs.sharpen) {
+                        ForEach(SharpenChoice.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    Text(prefs.sharpen == .off ? "The merge is left as it comes out: clean, but softer than the detail it holds. Fine if you sharpen in your raw editor." :
+                         "Undoes the softness the merge itself adds, so the recovered detail shows. Flat areas stay smooth.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 6) {

@@ -34,17 +34,21 @@ struct LenticularMain: App {
                 Button("Add RAW Files…") { AppDelegate.openPanel(model) }.keyboardShortcut("o")
             }
             CommandMenu("Burst") {
-                Button("Stack") { if let b = model.selected { model.stack(b) } }
+                Button(model.selection.count > 1 ? "Stack Selected" : "Stack") { model.stackSelected() }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(model.selected == nil)
+                    .disabled(model.selection.isEmpty)
                 Button("Stack All") { model.stackAll() }
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
                     .disabled(model.bursts.isEmpty)
                 Divider()
+                Button("Merge Selected Bursts") { withAnimation { model.merge(model.selection) } }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .disabled(model.mergeProblem(model.selection) != nil)
+                Divider()
                 Button("Cancel") { if let b = model.selected { model.cancel(b) } }
                     .disabled(!(model.selected?.isRunning ?? false))
-                Button("Remove") { if let b = model.selected { model.remove(b) } }
-                    .disabled(model.selected == nil)
+                Button(model.selection.count > 1 ? "Remove Selected" : "Remove") { model.remove(ids: model.selection) }
+                    .disabled(model.selection.isEmpty)
                 Button("Clear Finished") { model.clearFinished() }
             }
             CommandGroup(after: .help) {

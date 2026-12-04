@@ -86,7 +86,8 @@ public final class BurstItem: ObservableObject, Identifiable {
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var bursts: [BurstItem] = []
-    @Published public var selection: UUID?
+    /// Selected bursts (the sidebar allows several, for merging).
+    @Published public var selection: Set<UUID> = []
     @Published public var importing = false
     @Published public var importStatus = ""
     @Published public var notice: String?
@@ -95,7 +96,14 @@ public final class AppModel: ObservableObject {
 
     public init() {}
 
-    public var selected: BurstItem? { bursts.first { $0.id == selection } }
+    /// The burst shown in detail: the only selected one.
+    public var selected: BurstItem? {
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return bursts.first { $0.id == id }
+    }
+
+    /// Selected bursts in sidebar order.
+    public var selectedBursts: [BurstItem] { bursts.filter { selection.contains($0.id) } }
 
     /// Files and folders (searched one level deep) → bursts.
     public func open(_ urls: [URL]) {
@@ -117,18 +125,36 @@ public final class AppModel: ObservableObject {
             files = files.filter { !known.contains($0.standardizedFileURL.path) }
             let found = files.count
             let collected = Locked([FrameInfo?](repeating: nil, count: files.count))
+            let fingerprints = Locked([SceneSignature?](repeating: nil, count: files.count))
             let list = files
             DispatchQueue.concurrentPerform(iterations: list.count) { i in
                 let info = try? RawDecoder.info(list[i])
+                // a thumbnail-sized look at the scene lets a pause between shots be bridged
+                let sig = info == nil ? nil : Imaging.signature(for: list[i])
                 collected.with { $0[i] = info }
+                fingerprints.with { $0[i] = sig }
             }
             let infos = collected.current
             var ids = [String: URL]()
-            for (i, u) in files.enumerated() { if let inf = infos[i] { ids[inf.id] = u } }
+            var signatures = [String: SceneSignature]()
+            for (i, u) in files.enumerated() {
+                guard let inf = infos[i] else { continue }
+                ids[inf.id] = u
+                if let s = fingerprints.current[i] { signatures[inf.id] = s }
+            }
             let byID = ids
-            let groups = Bursts.group(infos.compactMap { $0 })
+            let groups = Bursts.group(infos.compactMap { $0 }, signatures: signatures)
             let unreadable = infos.filter { $0 == nil }.count
-            Diagnostics.event("import", ["files": .int(found), "bursts": .int(groups.count), "unreadable": .int(unreadable)])
+            // why each burst ended (for the diagnostics bundle when grouping looks wrong)
+            var splits = [String]()
+            for k in 0..<max(0, groups.count - 1) {
+                if let a = groups[k].frames.last, let b = groups[k + 1].frames.first, let why = Bursts.split(a, b, signatures: signatures) {
+                    let gap = zip(a.captureTime.map { [$0] } ?? [], b.captureTime.map { [$0] } ?? []).first.map { String(format: " %.1fs", $1.timeIntervalSince($0)) } ?? ""
+                    splits.append("\(a.fileName)→\(b.fileName): \(why)\(gap)")
+                }
+            }
+            Diagnostics.event("import", ["files": .int(found), "bursts": .int(groups.count), "unreadable": .int(unreadable),
+                                         "fingerprints": .int(signatures.count), "splits": .string(splits.prefix(40).joined(separator: "; "))])
             await MainActor.run {
                 var firstNew: UUID?
                 for g in groups {
@@ -139,7 +165,7 @@ public final class AppModel: ObservableObject {
                     b.loadThumbnails()
                     if firstNew == nil { firstNew = b.id }
                 }
-                if let n = firstNew { self.selection = n }
+                if let n = firstNew { self.selection = [n] }
                 self.importing = false
                 if found == 0 {
                     self.notice = urls.isEmpty ? nil : "No new RAW files there."
@@ -153,18 +179,72 @@ public final class AppModel: ObservableObject {
     /// Adds an in-memory burst (demo mode).
     public func add(_ burst: BurstItem) {
         bursts.append(burst)
-        selection = burst.id
+        selection = [burst.id]
     }
 
     public func remove(_ burst: BurstItem) {
-        burst.job?.cancel()
-        bursts.removeAll { $0.id == burst.id }
-        if selection == burst.id { selection = bursts.first?.id }
+        remove(ids: [burst.id])
+    }
+
+    public func remove(ids: Set<UUID>) {
+        for b in bursts where ids.contains(b.id) { b.job?.cancel() }
+        queue.removeAll { ids.contains($0) }
+        let first = bursts.firstIndex { ids.contains($0.id) } ?? 0
+        bursts.removeAll { ids.contains($0.id) }
+        selection.subtract(ids)
+        if selection.isEmpty, !bursts.isEmpty { selection = [bursts[min(first, bursts.count - 1)].id] }
     }
 
     public func clearFinished() {
-        bursts.removeAll { $0.job?.phase == .done }
-        if selected == nil { selection = bursts.first?.id }
+        let done = Set(bursts.filter { $0.job?.phase == .done }.map(\.id))
+        bursts.removeAll { done.contains($0.id) }
+        selection.subtract(done)
+        if selection.isEmpty, let f = bursts.first { selection = [f.id] }
+    }
+
+    // MARK: merging and splitting
+
+    /// Why these bursts can't become one (nil when they can).
+    public func mergeProblem(_ ids: Set<UUID>) -> String? {
+        let parts = bursts.filter { ids.contains($0.id) }
+        if parts.count < 2 { return "Select two or more bursts to merge." }
+        if parts.contains(where: { $0.isRunning || isQueued($0) }) { return "One of them is being stacked; wait for it or cancel it first." }
+        return Bursts.mergeProblem(parts.flatMap { $0.frames.map(\.info) })
+    }
+
+    /// Combines bursts into one, in capture order, before stacking. Left-out frames stay left out;
+    /// finished results stay on disk but the new burst starts fresh.
+    public func merge(_ ids: Set<UUID>) {
+        if let p = mergeProblem(ids) { notice = p; return }
+        let parts = bursts.filter { ids.contains($0.id) }
+        var seen = Set<String>()
+        let all = parts.flatMap(\.frames).filter { seen.insert($0.id).inserted }
+        let order = Bursts.ordered(all.map(\.info)).map(\.id)
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        let frames = all.sorted { (rank[$0.id] ?? 0) < (rank[$1.id] ?? 0) }
+        let merged = BurstItem(frames: frames)
+        for p in parts { merged.thumbnails.merge(p.thumbnails) { a, _ in a } }
+        merged.referenceID = parts.compactMap(\.referenceID).first
+        let at = bursts.firstIndex { ids.contains($0.id) } ?? bursts.count
+        bursts.removeAll { ids.contains($0.id) }
+        bursts.insert(merged, at: min(at, bursts.count))
+        selection = [merged.id]
+        if merged.thumbnails.count < frames.count { merged.loadThumbnails() }
+        Diagnostics.event("merge-bursts", ["bursts": .int(parts.count), "frames": .int(frames.count)])
+    }
+
+    /// Splits a burst in two: frames before `frameID` stay, the rest become a new burst after it.
+    public func split(_ burst: BurstItem, at frameID: String) {
+        guard !burst.isRunning, !isQueued(burst), let k = burst.frames.firstIndex(where: { $0.id == frameID }), k > 0 else { return }
+        let tail = Array(burst.frames[k...])
+        let rest = BurstItem(frames: tail)
+        for f in tail { rest.thumbnails[f.id] = burst.thumbnails[f.id] }
+        if let r = burst.referenceID, tail.contains(where: { $0.id == r }) { rest.referenceID = r; burst.referenceID = nil }
+        burst.frames.removeSubrange(k...)
+        burst.job = nil
+        let at = (bursts.firstIndex { $0.id == burst.id } ?? bursts.count - 1) + 1
+        bursts.insert(rest, at: min(at, bursts.count))
+        Diagnostics.event("split-burst", ["kept": .int(burst.frames.count), "split": .int(tail.count)])
     }
 
     // MARK: stacking
@@ -183,6 +263,11 @@ public final class AppModel: ObservableObject {
         for b in bursts where b.job == nil || b.job?.phase != .done { stack(b) }
     }
 
+    /// Stacks every selected burst, one after another.
+    public func stackSelected() {
+        for b in selectedBursts { stack(b) }
+    }
+
     public var queuedCount: Int { queue.count }
     public func isQueued(_ b: BurstItem) -> Bool { queue.contains(b.id) }
 
@@ -198,6 +283,7 @@ public final class AppModel: ObservableObject {
         settings.dropBlurryFrames = prefs.dropBlurry
         settings.removeMovingObjects = prefs.removeMoving
         settings.verify = prefs.verify
+        settings.sharpen = prefs.sharpen.strength
         if let r = burst.referenceID { settings.referenceIndex = frames.firstIndex { $0.id == r } }
         let job = StackJob(frames: frames)
         burst.job = job
