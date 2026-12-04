@@ -15,7 +15,11 @@ for a in "$@"; do
 done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then echo "Lenticular is a Mac app." >&2; exit 1; fi
-if [[ "$(uname -m)" != "arm64" ]]; then echo "Lenticular needs a Mac with Apple silicon (M1 or later)." >&2; exit 1; fi
+# Ask the hardware, not uname: under Rosetta (an Intel-mode Terminal or shell) uname -m says x86_64
+# even on an M-series Mac.
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != "1" ]]; then
+  echo "Lenticular needs a Mac with Apple silicon (M1 or later)." >&2; exit 1
+fi
 MAJOR=$(sw_vers -productVersion | cut -d. -f1)
 if (( MAJOR < 14 )); then echo "Lenticular needs macOS 14 Sonoma or later (this Mac has $(sw_vers -productVersion))." >&2; exit 1; fi
 
