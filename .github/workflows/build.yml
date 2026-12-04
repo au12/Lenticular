@@ -38,7 +38,8 @@ jobs:
       - name: Unit tests
         run: |
           set -o pipefail
-          swift test 2>&1 | tee out-test.log | tail -n 80
+          # release mode: the engine tests run real merges, which take minutes in a debug build
+          swift test -c release -Xswiftc -enable-testing 2>&1 | tee out-test.log | grep -E "error|warning: unreachable|Test Case.*(passed|failed)|Executed" | tail -n 80
       - name: Report test failures
         if: failure()
         run: grep -E "error:|failed|XCTAssert" out-test.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done || true

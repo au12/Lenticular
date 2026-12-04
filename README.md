@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/au12/lenticular/releases/latest"><b>Download Lenticular.pkg</b></a> ·
+  <a href="https://github.com/au12/Lenticular/releases/latest"><b>Download Lenticular.pkg</b></a> ·
   macOS 14+ on Apple silicon ·
   <a href="#shooting-for-lenticular">How to shoot</a> ·
   <a href="#troubleshooting-and-diagnostics">Diagnostics</a>
@@ -39,7 +39,7 @@
 
 ## Install
 
-1. Download **[Lenticular.pkg](https://github.com/au12/lenticular/releases/latest)** and open it.
+1. Download **[Lenticular.pkg](https://github.com/au12/Lenticular/releases/latest)** and open it.
 2. Click through the installer. It puts Lenticular in /Applications and the `lenticular` command in /usr/local/bin, then opens the app.
 
 <p align="center"><img src="docs/screenshots/installer.png" alt="The installer" width="560"></p>
@@ -116,7 +116,7 @@ Debug mode is self-contained (`Sources/LenticularDebug`): removing that target a
 Needs Xcode 16 (or its Command Line Tools) and Rust ([rustup.rs](https://rustup.rs)).
 
 ```bash
-git clone https://github.com/au12/lenticular && cd lenticular
+git clone https://github.com/au12/Lenticular && cd lenticular
 ./build.sh                 # builds FlashRaw, then build/Lenticular.app
 scripts/make_pkg.sh        # dist/Lenticular.pkg
 swift test                 # engine tests (also run on Linux)

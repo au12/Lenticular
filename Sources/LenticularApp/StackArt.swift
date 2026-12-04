@@ -35,12 +35,15 @@ struct StackArt: View {
     }
 
     static func draw(_ ctx: inout GraphicsContext, size: CGSize, count: Int, looks: [PrintLook], merge: Double, float: Double, time: Double) {
-        let s = min(size.width, size.height * 1.25) * 0.78
-        let spacing = s * 0.075 * (1 - merge * 0.92)
+        let width = Double(size.width), height = Double(size.height)
+        let s: Double = min(width, height * 1.25) * 0.78
+        let spacing: Double = s * 0.075 * (1 - merge * 0.92)
         let n = max(1, count)
-        let center = CGPoint(x: size.width / 2, y: size.height / 2 + spacing * Double(n - 1) / 2 - s * 0.02)
+        let cx: Double = width / 2
+        let cy: Double = height / 2 + spacing * Double(n - 1) / 2 - s * 0.02
         // soft vapour under the stack
-        let vapour = Path(ellipseIn: CGRect(x: center.x - s * 0.55, y: center.y - s * 0.12 + spacing * 0.6, width: s * 1.1, height: s * 0.42))
+        let vapourRect = CGRect(x: cx - s * 0.55, y: cy - s * 0.12 + spacing * 0.6, width: s * 1.1, height: s * 0.42)
+        let vapour = Path(ellipseIn: vapourRect)
         ctx.drawLayer { l in
             l.addFilter(.blur(radius: s * 0.08))
             l.fill(vapour, with: .color(.white.opacity(0.10 + 0.05 * sin(time * 0.8))))
@@ -49,18 +52,19 @@ struct StackArt: View {
             let look = i < looks.count ? looks[i] : PrintLook()
             if look.arrive <= 0.001 || look.reject >= 0.999 { continue }
             let j = jitter(i)
-            let loose = (1 - look.align) * (1 - merge)
-            let bob = float * sin(time * 1.3 + Double(i) * 0.7) * s * 0.008 * (1 - merge)
-            let arriveLift = (1 - easeOut(look.arrive)) * s * 0.55
-            let tumble = easeIn(look.reject)
-            var t = CGAffineTransform(translationX: center.x + tumble * s * 0.9,
-                                      y: center.y - spacing * Double(i) + bob - arriveLift + tumble * s * 0.35)
-            t = t.concatenating(.identity)
-            let iso = CGAffineTransform(a: cos(.pi / 6) * s, b: sin(.pi / 6) * s, c: -cos(.pi / 6) * s, d: sin(.pi / 6) * s, tx: 0, ty: 0)
-            let local = CGAffineTransform(translationX: j.dx * loose, y: j.dy * loose)
-                .rotated(by: j.rot * loose + tumble * 1.4)
+            let loose: Double = (1 - look.align) * (1 - merge)
+            let bob: Double = float * sin(time * 1.3 + Double(i) * 0.7) * s * 0.008 * (1 - merge)
+            let arriveLift: Double = (1 - easeOut(look.arrive)) * s * 0.55
+            let tumble: Double = easeIn(look.reject)
+            let tx: Double = cx + tumble * s * 0.9
+            let ty: Double = cy - spacing * Double(i) + bob - arriveLift + tumble * s * 0.35
+            let t = CGAffineTransform(translationX: tx, y: ty)
+            let c30: Double = cos(Double.pi / 6) * s, s30: Double = sin(Double.pi / 6) * s
+            let iso = CGAffineTransform(a: c30, b: s30, c: -c30, d: s30, tx: 0, ty: 0)
+            let angle: Double = j.rot * loose + tumble * 1.4
+            let local = CGAffineTransform(translationX: j.dx * loose, y: j.dy * loose).rotated(by: angle)
             let m = local.concatenating(iso).concatenating(t)
-            let alpha = min(1, look.arrive * 1.6) * (1 - tumble)
+            let alpha: Double = min(1, look.arrive * 1.6) * (1 - tumble)
             var layer = ctx
             layer.opacity = alpha
             drawPrint(&layer, transform: m, s: s, time: time + Double(i) * 0.37, glow: look.glow, isTop: i == n - 1, rejected: look.reject > 0)
