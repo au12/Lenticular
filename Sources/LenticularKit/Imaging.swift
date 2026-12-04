@@ -81,14 +81,26 @@ public enum Imaging {
             while x0 + cell < w - cell / 2 {
                 var e: Float = 0
                 for y in y0..<(y0 + cell) {
+                    let below: Int = min(h - 1, y + 1)
                     for x in x0..<(x0 + cell - 1) {
-                        let a = small.data[(y * w + x) * 3 + 1], b = small.data[(y * w + x + 1) * 3 + 1]
-                        let c = small.data[(min(h - 1, y + 1) * w + x) * 3 + 1]
-                        let d1 = a.squareRoot() - b.squareRoot(), d2 = a.squareRoot() - c.squareRoot()
-                        e += d1 * d1 + d2 * d2
+                        let i0: Int = (y * w + x) * 3 + 1
+                        let i1: Int = i0 + 3
+                        let i2: Int = (below * w + x) * 3 + 1
+                        let a: Float = max(0, small.data[i0]).squareRoot()
+                        let b: Float = max(0, small.data[i1]).squareRoot()
+                        let c: Float = max(0, small.data[i2]).squareRoot()
+                        let dx: Float = a - b
+                        let dy: Float = a - c
+                        e += dx * dx
+                        e += dy * dy
                     }
                 }
-                if e > bestE { bestE = e; best = ((Double(x0) + Double(cell) / 2) / Double(w), (Double(y0) + Double(cell) / 2) / Double(h)) }
+                if e > bestE {
+                    bestE = e
+                    let u: Double = (Double(x0) + Double(cell) / 2) / Double(w)
+                    let v: Double = (Double(y0) + Double(cell) / 2) / Double(h)
+                    best = (u, v)
+                }
                 x0 += cell / 2
             }
             y0 += cell / 2

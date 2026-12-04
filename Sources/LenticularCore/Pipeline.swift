@@ -70,6 +70,8 @@ public struct StackSettings: Codable, Sendable, Equatable {
     public var crop = true
     public var referenceIndex: Int? = nil
     public var excludedFrames: Set<Int> = []
+    /// Beyond this many frames the extra ones add little but memory; the sharpest are kept.
+    public var maxFrames: Int? = 30
     public init() {}
 }
 
@@ -220,6 +222,15 @@ public final class StackPipeline {
                 }
                 active = keep
             }
+        }
+        if let cap = settings.maxFrames, cap >= 3, active.count > cap {
+            var keep = Array(active.sorted { (sharp[$0] ?? 0) > (sharp[$1] ?? 0) }.prefix(cap))
+            if let r = settings.referenceIndex, active.contains(r), !keep.contains(r) { keep[keep.count - 1] = r }
+            for i in active where !keep.contains(i) {
+                reports[i].kept = false
+                reports[i].reason = "Burst trimmed to its \(cap) sharpest frames"
+            }
+            active = active.filter { keep.contains($0) }
         }
         // initial reference: sharp and near the middle of the burst
         var ref: Int
