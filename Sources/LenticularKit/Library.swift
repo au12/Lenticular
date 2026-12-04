@@ -40,8 +40,7 @@ public final class BurstItem: ObservableObject, Identifiable {
         guard let f = frames.first else { return "Empty burst" }
         if let d = f.info.captureTime {
             let df = DateFormatter()
-            df.dateStyle = .medium
-            df.timeStyle = .medium
+            df.setLocalizedDateFormatFromTemplate("MMMdjmm")
             return df.string(from: d)
         }
         return f.url.deletingLastPathComponent().lastPathComponent

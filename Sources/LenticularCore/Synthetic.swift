@@ -207,9 +207,9 @@ public enum Synthetic {
     }
 
     /// The ideal result for the burst's first frame (foreground and moving object included).
-    public static func groundTruth(spec: Spec, scale: Double, rect: PixelRect, toScene: Mat3 = .identity) -> RGBImage {
+    public static func groundTruth(spec: Spec, scale: Double, rect: PixelRect, toScene: Mat3 = .identity, frame: Int = 0) -> RGBImage {
         var out = RGBImage(width: rect.width, height: rect.height)
-        let oc = objectCenter(frame: 0)
+        let oc = objectCenter(frame: frame)
         out.data.withUnsafeMutableBufferPointer { ob in
             let o = ob.baseAddress!
             Parallel.bands(rect.height) { rows in

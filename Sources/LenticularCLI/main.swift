@@ -214,6 +214,8 @@ func runInfo(_ args: [String]) throws {
 func runSynthetic(_ args: [String]) throws {
     var spec = Synthetic.Spec()
     var out: String? = nil
+    var noVerify = false
+    var previewPath: String? = nil
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -227,6 +229,8 @@ func runSynthetic(_ args: [String]) throws {
         case "--wild": spec.maxShift = 40; spec.maxRotation = 3; spec.scaleJitter = 0.01
         case "-o", "--output": i += 1; out = args[i]
         case "--debug": DebugRecorder.shared.start()
+        case "--no-verify": noVerify = true
+        case "--save-preview": i += 1; previewPath = args[i]
         default: throw CLIError(description: "unknown option \(args[i])")
         }
         i += 1
@@ -239,16 +243,32 @@ func runSynthetic(_ args: [String]) throws {
     }
     var settings = StackSettings()
     settings.scale = 2
+    settings.verify = !noVerify
     let progress = ProgressPrinter()
     let t = Date()
     let result = try StackPipeline().run(inputs, settings: settings) { progress.update($0) }
     let gt = Synthetic.groundTruth(spec: spec, scale: result.scale, rect: result.outputRect,
-                                   toScene: burst.truth[result.referenceIndex].inverse ?? .identity)
+                                   toScene: burst.truth[result.referenceIndex].inverse ?? .identity, frame: result.referenceIndex)
     let base = Synthetic.baseline(burst.mosaics[result.referenceIndex], scale: result.scale, rect: result.outputRect)
     print(String(format: "%d frames %d×%d → %d×%d in %.2f s · PSNR %.2f dB (single frame %.2f dB) · quality %d",
                  spec.frames, spec.width, spec.height, result.image.width, result.image.height, Date().timeIntervalSince(t),
                  Synthetic.psnr(result.image, gt), Synthetic.psnr(base, gt), result.quality.score))
     for f in result.frames where !f.kept { print("  dropped \(f.name): \(f.reason ?? "")") }
+    for d in result.quality.details { print("  · \(d)") }
+    if let p = previewPath {
+        // merged | ground truth, 8-bit PPM
+        let img = result.image, w = img.width, h = img.height
+        var ppm = Data("P6\n\(w * 2) \(h)\n255\n".utf8)
+        for y in 0..<h {
+            for src in [img, gt] {
+                for x in 0..<w {
+                    let (r, g, b) = src.pixel(x, y)
+                    for v in [r, g, b] { ppm.append(UInt8(max(0, min(255, pow(max(0, v), 1 / 2.2) * 255)))) }
+                }
+            }
+        }
+        try ppm.write(to: URL(fileURLWithPath: p))
+    }
     if let o = out {
         let dir = URL(fileURLWithPath: o)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

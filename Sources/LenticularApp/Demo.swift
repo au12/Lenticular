@@ -52,9 +52,13 @@ enum Demo {
             job.startInMemory(inputs, settings: settings, allowGPU: Preferences.shared.useGPU)
             waitThenCapture(job)
         case "settings":
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                if let w = NSApp.windows.first(where: { $0.isVisible && $0.title != "Lenticular" && $0.frame.width < 900 }) { write(w) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                let main = mainWindow()
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    let others = NSApp.windows.filter { $0.isVisible && $0 !== main && $0.frame.width > 300 }
+                    if let w = others.first { w.makeKeyAndOrderFront(nil); write(w) }
+                }
             }
         default:
             captureWindow(after: 3)
@@ -106,7 +110,6 @@ enum Demo {
             info.exposureTime = 1.0 / 250; info.fNumber = 5.6; info.iso = 100; info.focalLength = 35
             info.width = 8688; info.height = 5792
             info.captureTime = start.addingTimeInterval(Double(k) * 0.2)
-            info.whiteBalance = [2.05, 1, 1.45]
             items.append(FrameItem(url: URL(fileURLWithPath: "/Demo/\(name)"), info: info))
         }
         let b = BurstItem(frames: items)
@@ -119,7 +122,7 @@ enum Demo {
 
     // MARK: animation frames for the README
 
-    @MainActor static func renderAnimation(to dir: URL, fps: Double = 15, seconds: Double = 7) {
+    @MainActor static func renderAnimation(to dir: URL, fps: Double = 12, seconds: Double = 7) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let n = 8
         for f in 0..<Int(seconds * fps) {
@@ -138,15 +141,16 @@ enum Demo {
             let fade = 1 - smooth((t - 6.5) / 0.5)
             let view = ZStack {
                 Theme.sky
-                StackArt(count: n, looks: looks, merge: merge, float: 1, time: t)
-                    .opacity(fade)
-                VStack {
-                    Spacer()
-                    Text(caption(t)).font(.system(size: 20, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.92))
-                        .padding(.bottom, 22)
+                VStack(spacing: 4) {
+                    StackArt(count: n, looks: looks, merge: merge, float: 1, time: t)
+                        .opacity(fade)
+                        .frame(height: 300)
+                    Text(caption(t)).font(.system(size: 17, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.92))
+                        .opacity(fade)
                 }
+                .padding(.vertical, 14)
             }
-            .frame(width: 720, height: 450)
+            .frame(width: 560, height: 360)
             .environment(\.colorScheme, .dark)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 1

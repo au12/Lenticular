@@ -36,11 +36,13 @@ struct StackArt: View {
 
     static func draw(_ ctx: inout GraphicsContext, size: CGSize, count: Int, looks: [PrintLook], merge: Double, float: Double, time: Double) {
         let width = Double(size.width), height = Double(size.height)
-        let s: Double = min(width, height * 1.25) * 0.78
-        let spacing: Double = s * 0.075 * (1 - merge * 0.92)
         let n = max(1, count)
+        // a print spans 1.49 s across and 0.86 s down; the whole stack rises at most 0.3 s
+        let step: Double = n > 1 ? min(0.075, 0.30 / Double(n - 1)) : 0
+        let s: Double = min(width / 1.62, height / (0.95 + step * Double(n - 1) + 0.1))
+        let spacing: Double = s * step * (1 - merge * 0.92)
         let cx: Double = width / 2
-        let cy: Double = height / 2 + spacing * Double(n - 1) / 2 - s * 0.02
+        let cy: Double = height / 2 + spacing * Double(n - 1) / 2
         // soft vapour under the stack
         let vapourRect = CGRect(x: cx - s * 0.55, y: cy - s * 0.12 + spacing * 0.6, width: s * 1.1, height: s * 0.42)
         let vapour = Path(ellipseIn: vapourRect)

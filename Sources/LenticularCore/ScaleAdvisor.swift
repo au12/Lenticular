@@ -41,7 +41,9 @@ public enum ScaleAdvisor {
         let c2 = coverage(4)
         let c15 = coverage(3)
         var rec: Double
-        if c2 >= 0.62 { rec = 2 } else if c15 >= 0.6 { rec = 1.5 } else { rec = 1 }
+        // 12 frames at random phases fill about 54% of the 4×4 grid and 2x already works well;
+        // the bar is "enough distinct phases", not "all of them"
+        if c2 >= 0.45 && H.count >= 7 { rec = 2 } else if c15 >= 0.45 { rec = 1.5 } else { rec = 1 }
         if rec < 2 {
             notes.append(rec == 1
                 ? "The frames barely moved between shots, so there is little sub-pixel detail to recover. Clean 1x will still cut noise."

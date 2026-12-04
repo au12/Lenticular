@@ -75,7 +75,7 @@ public final class StackJob: ObservableObject, Identifiable {
     @Published public private(set) var frameStates: [FrameState]
     @Published public private(set) var result: JobResult?
     @Published public private(set) var engineName = ""
-    public let started = Date()
+    @Published public private(set) var started = Date()
     @Published public private(set) var finished: Date?
     public var onFinish: ((StackJob) -> Void)?
     let cancelToken = CancelToken()
@@ -225,6 +225,7 @@ public final class StackJob: ObservableObject, Identifiable {
     /// A merge of in-memory frames (demo mode, the GPU check) without export.
     public func startInMemory(_ inputs: [StackInput], settings: StackSettings, allowGPU: Bool) {
         let token = cancelToken
+        let startedAt = started
         Task.detached(priority: .userInitiated) { [self] in
             let throttle = Throttle()
             do {
@@ -242,7 +243,7 @@ public final class StackJob: ObservableObject, Identifiable {
                         self.detail = p.detail
                     }
                 }
-                let jr = StackJob.makeResult(result, reference: inputs[result.referenceIndex], outputs: [], elapsed: 0)
+                let jr = StackJob.makeResult(result, reference: inputs[result.referenceIndex], outputs: [], elapsed: Date().timeIntervalSince(startedAt))
                 await MainActor.run {
                     for f in result.frames where f.index < self.frameStates.count {
                         self.frameStates[f.index] = f.kept ? .aligned : .rejected(f.reason ?? "Left out")
@@ -266,6 +267,7 @@ public final class StackJob: ObservableObject, Identifiable {
 
     /// Freezes the job mid-merge (demo screenshots).
     public func freeze(stage: StackProgress.Stage, fraction: Double, states: [FrameState], detail: String) {
+        self.started = Date().addingTimeInterval(-19)
         self.phase = .stacking
         self.stage = stage
         self.fraction = fraction

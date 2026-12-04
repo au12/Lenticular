@@ -26,7 +26,7 @@ struct ResultView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             ReportPanel(burst: burst, job: job, result: result, loupe: loupeImages, loupePoint: loupePoint)
-                .frame(width: 360)
+                .frame(width: 330)
         }
         .onChange(of: loupePoint) { p in
             guard let p else { return }
@@ -135,7 +135,7 @@ struct ReportPanel: View {
                     stat("Frames", "\(result.stack.mergedFrameCount) of \(job.frames.count) merged")
                     stat("Scale", String(format: "%.2g× (advisor: %.2g×)", result.stack.scale, result.stack.advice.recommended))
                     stat("Size", "\(result.stack.image.width) × \(result.stack.image.height)")
-                    stat("Alignment", String(format: "%.2f px between frames", result.stack.alignmentRMSE))
+                    stat("Hand shake", shake)
                     stat("Time", "\(result.elapsed.clock) · \(job.engineName)")
                 }
                 .font(.callout)
@@ -216,6 +216,12 @@ struct ReportPanel: View {
             .padding(18)
         }
         .background(.ultraThinMaterial)
+    }
+
+    var shake: String {
+        let kept = result.stack.frames.filter(\.kept)
+        let shift = kept.map(\.shift).max() ?? 0, rot = kept.map { abs($0.rotation) }.max() ?? 0
+        return String(format: "up to %.1f px and %.2f°", shift, rot)
     }
 
     @ViewBuilder func stat(_ k: String, _ v: String) -> some View {

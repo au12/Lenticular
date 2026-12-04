@@ -579,11 +579,19 @@ public final class StackPipeline {
         let x1 = Int(floor(Double(outRect.maxX) / f)), y1 = Int(floor(Double(outRect.maxY) / f))
         guard x1 - x0 > tile, y1 - y0 > tile else { return [] }
         let norm = 1 / (wb[0] + 2 + wb[2])
+        /// The merge averaged over one proxy pixel's footprint (what a quad of the sensor sees).
         func mergedLuma(_ px: Int, _ py: Int) -> Float {
-            let ox = Int((Double(px) + 0.5) * f) - outRect.x, oy = Int((Double(py) + 0.5) * f) - outRect.y
-            guard ox >= 0, oy >= 0, ox < image.width, oy < image.height else { return .nan }
-            let (r, g, b) = image.pixel(ox, oy)
-            let v = (r * wb[0] + 2 * g + b * wb[2]) * norm
+            let ox0 = Int((Double(px) * f).rounded()) - outRect.x, oy0 = Int((Double(py) * f).rounded()) - outRect.y
+            let ox1 = Int((Double(px + 1) * f).rounded()) - outRect.x, oy1 = Int((Double(py + 1) * f).rounded()) - outRect.y
+            guard ox0 >= 0, oy0 >= 0, ox1 <= image.width, oy1 <= image.height, ox1 > ox0, oy1 > oy0 else { return .nan }
+            var acc: Float = 0
+            for oy in oy0..<oy1 {
+                for ox in ox0..<ox1 {
+                    let (r, g, b) = image.pixel(ox, oy)
+                    acc += (r * wb[0] + 2 * g + b * wb[2]) * norm
+                }
+            }
+            let v = acc / Float((ox1 - ox0) * (oy1 - oy0))
             return v > 0 ? v.squareRoot() : 0
         }
         let tw = (x1 - x0) / tile, th = (y1 - y0) / tile
@@ -607,9 +615,17 @@ public final class StackPipeline {
                                         let lm = mergedLuma(x, y)
                                         let d = fr.flow.displacement(Double(x) + 0.5, Double(y) + 0.5)
                                         let q = fr.H.apply(Vec2(Double(x) + 0.5 + d.x, Double(y) + 0.5 + d.y))
-                                        let qx = Int(q.x), qy = Int(q.y)
-                                        if !lm.isNaN && qx >= 0 && qy >= 0 && qx < pw && qy < ph {
-                                            let v = m.quadLinear(qx, qy, wb: (wb[0], wb[2])) * 4 * norm * fr.gain
+                                        // bilinear between the four nearest quads, so a frame's sub-pixel phase
+                                        // doesn't show up as error
+                                        let fx = q.x - 0.5, fy = q.y - 0.5
+                                        let qx = Int(floor(fx)), qy = Int(floor(fy))
+                                        if !lm.isNaN && qx >= 0 && qy >= 0 && qx + 1 < pw && qy + 1 < ph {
+                                            let ax = Float(fx - Double(qx)), ay = Float(fy - Double(qy))
+                                            let w2 = (wb[0], wb[2])
+                                            let a = m.quadLinear(qx, qy, wb: w2), b = m.quadLinear(qx + 1, qy, wb: w2)
+                                            let c = m.quadLinear(qx, qy + 1, wb: w2), dd = m.quadLinear(qx + 1, qy + 1, wb: w2)
+                                            let lin = (a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + dd * ax) * ay
+                                            let v = lin * 4 * norm * fr.gain
                                             let lf = v > 0 ? v.squareRoot() : 0
                                             let diff = lm - lf
                                             s += diff * diff; n += 1
@@ -636,7 +652,7 @@ public final class StackPipeline {
             let med = LinAlg.median(col)
             for fi in 0..<frames.count where !frames[fi].isReference {
                 let e = errors[fi][t]
-                if e > max(floor2, 4 * med) && e > 0 { bad.append((fi, t)) }
+                if e > max(floor2, 6 * med) && e > 0 { bad.append((fi, t)) }
             }
         }
         guard !bad.isEmpty else { return [] }

@@ -20,7 +20,8 @@ public struct FrameInfo: Codable, Sendable, Identifiable, Hashable {
     public var orientation: Int = 1
     public var cfa: [UInt8] = [0, 1, 1, 2]
     public var whiteBalance: [Float] = [1, 1, 1]
-    public var xyzToCamera: [Double] = Matrix3.identity.m
+    /// XYZ (D65) -> camera. Defaults to a neutral "camera" whose RGB is linear sRGB (synthetic data, unknown cameras).
+    public var xyzToCamera: [Double] = ColorSpace.sRGB.toXYZ.inverse!.m
     public var whiteLevel: Int = 0
     public var blackLevel: Double = 0
     public var isFullRaw: Bool = true      // false for sRAW / mRAW and other non-mosaic files

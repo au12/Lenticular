@@ -102,7 +102,7 @@ jobs:
           /Applications/Lenticular.app/Contents/MacOS/Lenticular --render-animation "$PWD/out/animation" || true
           ls out/animation | wc -l
           python3 -m venv .venv && . .venv/bin/activate && pip install -q pillow
-          python3 scripts/make_gif.py out/animation out/screenshots/how-it-works.gif || true
+          python3 scripts/make_gif.py out/animation out/screenshots/how-it-works.gif 12 || true
           open dist/Lenticular.pkg
           sleep 8
           id=$(swift scripts/window_id.swift Installer) && screencapture -x -o -l "$id" out/screenshots/installer.png

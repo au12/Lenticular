@@ -16,7 +16,7 @@ final class PipelineTests: XCTestCase {
         settings.scale = scale
         settings.referenceIndex = reference
         let r = try StackPipeline().run(inputs(burst), settings: settings)
-        let gt = Synthetic.groundTruth(spec: spec, scale: r.scale, rect: r.outputRect, toScene: burst.truth[r.referenceIndex].inverse ?? .identity)
+        let gt = Synthetic.groundTruth(spec: spec, scale: r.scale, rect: r.outputRect, toScene: burst.truth[r.referenceIndex].inverse ?? .identity, frame: r.referenceIndex)
         let base = Synthetic.baseline(burst.mosaics[r.referenceIndex], scale: r.scale, rect: r.outputRect)
         return (r, Synthetic.psnr(r.image, gt), Synthetic.psnr(base, gt), burst)
     }
