@@ -149,7 +149,8 @@ public final class AppModel: ObservableObject {
             var splits = [String]()
             for k in 0..<max(0, groups.count - 1) {
                 if let a = groups[k].frames.last, let b = groups[k + 1].frames.first, let why = Bursts.split(a, b, signatures: signatures) {
-                    let gap = zip(a.captureTime.map { [$0] } ?? [], b.captureTime.map { [$0] } ?? []).first.map { String(format: " %.1fs", $1.timeIntervalSince($0)) } ?? ""
+                    var gap = ""
+                    if let ta = a.captureTime, let tb = b.captureTime { gap = String(format: " %.1fs", tb.timeIntervalSince(ta)) }
                     splits.append("\(a.fileName)→\(b.fileName): \(why)\(gap)")
                 }
             }
