@@ -432,8 +432,14 @@ public final class StackPipeline {
                         (hk, f) = LocalAlign.refine(reference: flowRef, frame: proxy, H: hk, extraSearch: 6, seed: seed ?? f)
                     }
                     H[k] = hk
-                    flows[k] = f
-                    reports[k].flowRMS = f.rms * 2
+                    if settings.removeMovingObjects {
+                        // Erasing mode: local flow would chase the passer-by and line it up across
+                        // frames; only the global alignment is used, so whatever moves stays out.
+                        flows[k] = FlowField.zero(proxyWidth: pw, proxyHeight: ph)
+                    } else {
+                        flows[k] = f
+                        reports[k].flowRMS = f.rms * 2
+                    }
                 }
                 // sharpness per tile, measured in the reference's geometry
                 // Detail per region, measured on the frame's own pixels (warping would blur it and
@@ -470,11 +476,14 @@ public final class StackPipeline {
                 for ty in 0..<sth {
                     for tx in 0..<stw {
                         let ti = ty * stw + tx
-                        var best: Float = 1e-12
-                        for j in active { best = max(best, tileEnergy[j]![ti]) }
                         if energies[ti] < 0 { continue }        // frame doesn't cover this tile
-                        // full weight within 15% of the sharpest frame here, fading to 0.15 at half of it
-                        let w = max(0.15, min(1, (energies[ti] / best - 0.5) / 0.35))
+                        // Compared with the burst's typical (median) detail here, not the maximum: a
+                        // passer-by adds edges to the frames it appears in and must not make the
+                        // others look soft. Full weight from 80% of typical, fading to 0.15 at 45%.
+                        var col = [Float]()
+                        for j in active where tileEnergy[j]![ti] >= 0 { col.append(tileEnergy[j]![ti]) }
+                        let typical = max(1e-12, LinAlg.median(col))
+                        let w = max(0.15, min(1, (energies[ti] / typical - 0.45) / 0.35))
                         if w >= 0.999 { continue }
                         for y in (ty * sharpTile)..<min(ph, (ty + 1) * sharpTile) {
                             for x in (tx * sharpTile)..<min(pw, (tx + 1) * sharpTile) {
@@ -537,6 +546,8 @@ public final class StackPipeline {
         }
         var ms = MergeSettings()
         ms.scale = scale
+        // Erasing mode: the reference only fills real holes, or it would bring its passer-by back
+        if settings.removeMovingObjects { ms.frameThreshold = 1 }
         report(.merging, 0.66, engine.name)
         var image = try stage("merge") { () -> RGBImage in
             try engine.render(frames: mergeFrames, precision: precision, settings: ms, rect: outRect, defects: defects,
@@ -818,26 +829,78 @@ public final class StackPipeline {
         return out
     }
 
+    /// Trust against the burst's consensus (median) instead of the reference: whatever only some
+    /// frames show (a passer-by) is rejected wherever it appears, the reference included. Texture
+    /// and aliasing are tolerated through the consensus's own local variation.
     static func consensusTrust(luma: [Float16], consensus: [Float], noiseSigma: Float, width: Int, height: Int) -> [UInt8] {
-        var raw = [Float](repeating: 0, count: width * height)
-        for i in 0..<(width * height) {
-            let a = Float(luma[i]), b = consensus[i]
-            if a.isNaN || b.isNaN { raw[i] = 0; continue }
-            let d = (a - b) / (3 * noiseSigma + 0.02 * b)
-            raw[i] = exp2(-d * d)
-        }
-        // 5×5 min filter
-        var out = raw
-        for y in 0..<height {
-            for x in 0..<width {
-                var m: Float = 1
-                for yy in max(0, y - 2)...min(height - 1, y + 2) {
-                    for xx in max(0, x - 2)...min(width - 1, x + 2) { m = min(m, raw[yy * width + xx]) }
+        // local standard deviation of the consensus (3×3)
+        var localSD = [Float](repeating: 0, count: width * height)
+        localSD.withUnsafeMutableBufferPointer { lb in
+            let l = lb.baseAddress!
+            Parallel.bands(height) { rows in
+                for y in rows {
+                    for x in 0..<width {
+                        var s: Float = 0, s2: Float = 0, n: Float = 0
+                        for yy in max(0, y - 1)...min(height - 1, y + 1) {
+                            for xx in max(0, x - 1)...min(width - 1, x + 1) {
+                                let v = consensus[yy * width + xx]
+                                if v.isNaN { continue }
+                                s += v; s2 += v * v; n += 1
+                            }
+                        }
+                        l[y * width + x] = n > 1 ? max(0, s2 / n - (s / n) * (s / n)).squareRoot() : 0
+                    }
                 }
-                out[y * width + x] = m
             }
         }
-        return out.map { UInt8(max(0, min(255, ($0 * 255).rounded()))) }
+        var raw = [Float](repeating: 0, count: width * height)
+        raw.withUnsafeMutableBufferPointer { rb in
+            let r = rb.baseAddress!
+            Parallel.bands(height) { rows in
+                for y in rows {
+                    for x in 0..<width {
+                        let i = y * width + x
+                        let a = Float(luma[i]), b = consensus[i]
+                        if a.isNaN || b.isNaN { r[i] = 0; continue }
+                        let tolerance = 3 * noiseSigma + 0.02 * b + 1.2 * localSD[i]
+                        let d = (a - b) / tolerance
+                        r[i] = max(0, min(1, 4 * exp(-d * d) - 0.12))
+                    }
+                }
+            }
+        }
+        // 5×5 min filter
+        var tmp = raw
+        raw.withUnsafeBufferPointer { rb in
+            tmp.withUnsafeMutableBufferPointer { tb in
+                let r = rb.baseAddress!, t = tb.baseAddress!
+                Parallel.bands(height) { rows in
+                    for y in rows {
+                        for x in 0..<width {
+                            var m: Float = 1
+                            for xx in max(0, x - 2)...min(width - 1, x + 2) { m = min(m, r[y * width + xx]) }
+                            t[y * width + x] = m
+                        }
+                    }
+                }
+            }
+        }
+        var out = [UInt8](repeating: 0, count: width * height)
+        tmp.withUnsafeBufferPointer { tb in
+            out.withUnsafeMutableBufferPointer { ob in
+                let t = tb.baseAddress!, o = ob.baseAddress!
+                Parallel.bands(height) { rows in
+                    for y in rows {
+                        for x in 0..<width {
+                            var m: Float = 1
+                            for yy in max(0, y - 2)...min(height - 1, y + 2) { m = min(m, t[yy * width + x]) }
+                            o[y * width + x] = UInt8(max(0, min(255, (m * 255).rounded())))
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     static func quality(reports: [FrameReport], active: [Int], advice: ScaleAdvice, scale: Double, rmse: Double, warnings: [String]) -> QualityReport {

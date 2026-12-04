@@ -216,6 +216,7 @@ func runSynthetic(_ args: [String]) throws {
     var spec = Synthetic.Spec()
     var out: String? = nil
     var noVerify = false
+    var removeMoving = false
     var previewPath: String? = nil
     var i = 0
     while i < args.count {
@@ -231,6 +232,7 @@ func runSynthetic(_ args: [String]) throws {
         case "-o", "--output": i += 1; out = args[i]
         case "--debug": DebugRecorder.shared.start()
         case "--no-verify": noVerify = true
+        case "--remove-moving": removeMoving = true
         case "--save-preview": i += 1; previewPath = args[i]
         default: throw CLIError(description: "unknown option \(args[i])")
         }
@@ -245,6 +247,7 @@ func runSynthetic(_ args: [String]) throws {
     var settings = StackSettings()
     settings.scale = 2
     settings.verify = !noVerify
+    settings.removeMovingObjects = removeMoving
     let progress = ProgressPrinter()
     let t = Date()
     let result = try StackPipeline().run(inputs, settings: settings) { progress.update($0) }

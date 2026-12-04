@@ -54,6 +54,23 @@ final class PipelineTests: XCTestCase {
         XCTAssertGreaterThan(merged, single + 4)
     }
 
+    func testEraseMovingObjects() throws {
+        var spec = Synthetic.Spec()
+        spec.width = 600; spec.height = 400; spec.movingObject = true
+        let burst = Synthetic.makeBurst(spec)
+        var settings = StackSettings()
+        settings.scale = 2
+        settings.removeMovingObjects = true
+        let r = try StackPipeline().run(inputs(burst), settings: settings)
+        // where the reference saw the (yellow) object, the merge must show the background
+        let oc = Synthetic.objectCenter(frame: r.referenceIndex)
+        let p = burst.truth[r.referenceIndex].apply(Vec2(oc.x * Double(spec.width), oc.y * Double(spec.width)))
+        let x = Int(p.x * r.scale) - r.outputRect.x, y = Int(p.y * r.scale) - r.outputRect.y
+        XCTAssert(x >= 0 && y >= 0 && x < r.image.width && y < r.image.height)
+        let (red, _, blue) = r.image.pixel(x, y)
+        XCTAssertGreaterThan(blue / max(red, 1e-6), 0.5, "the passer-by is still there (r \(red), b \(blue))")
+    }
+
     func testBadFramesAreLeftOut() throws {
         var spec = Synthetic.Spec()
         spec.width = 512; spec.height = 340; spec.blurredFrames = [3]; spec.foreignFrame = 6
