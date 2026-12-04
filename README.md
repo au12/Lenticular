@@ -112,6 +112,8 @@ Lenticular has a **debug mode** (on by default during 1.0 testing; Settings › 
 
 **Help › Export Diagnostics…** (⌥⌘D) saves all of it, plus macOS's crash reports for Lenticular, into **one .zip**. Send that file with a sentence about what happened. **Copy Debug Summary** puts a one-page summary on the clipboard to paste into a message.
 
+<p align="center"><img src="docs/screenshots/settings.png" alt="Settings › Debug" width="480"></p>
+
 Debug mode is self-contained (`Sources/LenticularDebug`): removing that target and the two lines that reference `DebugSupport` takes it out completely.
 
 ## Building from source
