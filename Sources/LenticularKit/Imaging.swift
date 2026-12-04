@@ -58,6 +58,44 @@ public enum Imaging {
         }
     }
 
+    /// Normalised sensor position -> normalised upright display position.
+    public static func displayPoint(_ su: Double, _ sv: Double, orientation: Int) -> (Double, Double) {
+        switch orientation {
+        case 3: return (1 - su, 1 - sv)
+        case 6: return (1 - sv, su)
+        case 8: return (sv, 1 - su)
+        default: return (su, sv)
+        }
+    }
+
+    /// Where the image has the most fine detail (normalised sensor coordinates): the loupe starts there.
+    public static func mostDetailed(_ img: RGBImage) -> (Double, Double) {
+        let small = img.fitted(longSide: 512)
+        let w = small.width, h = small.height
+        guard w > 16, h > 16 else { return (0.5, 0.5) }
+        let cell = max(8, min(w, h) / 10)
+        var best = (0.5, 0.5), bestE: Float = -1
+        var y0 = cell / 2
+        while y0 + cell < h - cell / 2 {
+            var x0 = cell / 2
+            while x0 + cell < w - cell / 2 {
+                var e: Float = 0
+                for y in y0..<(y0 + cell) {
+                    for x in x0..<(x0 + cell - 1) {
+                        let a = small.data[(y * w + x) * 3 + 1], b = small.data[(y * w + x + 1) * 3 + 1]
+                        let c = small.data[(min(h - 1, y + 1) * w + x) * 3 + 1]
+                        let d1 = a.squareRoot() - b.squareRoot(), d2 = a.squareRoot() - c.squareRoot()
+                        e += d1 * d1 + d2 * d2
+                    }
+                }
+                if e > bestE { bestE = e; best = ((Double(x0) + Double(cell) / 2) / Double(w), (Double(y0) + Double(cell) / 2) / Double(h)) }
+                x0 += cell / 2
+            }
+            y0 += cell / 2
+        }
+        return best
+    }
+
     /// Tone-mapped Display P3 rendering of camera RGB, upright.
     public static func render(_ img: RGBImage, color: CameraColor, exposure: Float?, orientation: Int) -> CGImage? {
         let rgb = ToneMap.render8(img, color: color, space: .displayP3, exposure: exposure)

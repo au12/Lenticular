@@ -281,6 +281,112 @@ func runSynthetic(_ args: [String]) throws {
     }
 }
 
+/// A realistic test: one real RAW file becomes the "scene", a camera with half its resolution
+/// shoots a handheld burst of it, and the merge is scored against the original.
+func runSimulate(_ args: [String]) throws {
+    guard let path = args.first(where: { !$0.hasPrefix("-") }) else { throw CLIError(description: "simulate needs a RAW file") }
+    var frames = 12, shift = 6.0, rotation = 0.8, noVerify = false, removeMoving = false
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--frames": i += 1; frames = Int(args[i]) ?? frames
+        case "--shift": i += 1; shift = Double(args[i]) ?? shift
+        case "--rotation": i += 1; rotation = Double(args[i]) ?? rotation
+        case "--no-verify": noVerify = true
+        case "--remove-moving": removeMoving = true
+        default: break
+        }
+        i += 1
+    }
+    let decoded = try RawDecoder.decode(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+    let m = decoded.mosaic
+    let scene = Demosaic.render(m, scale: 1, rect: PixelRect(x: 0, y: 0, width: m.width, height: m.height))
+    let W = (m.width / 2) & ~1, H = (m.height / 2) & ~1
+    print("Scene \(m.width)×\(m.height) from \(decoded.info.fileName); simulated camera \(W)×\(H), \(frames) frames")
+    func sampleScene(_ x: Double, _ y: Double, _ c: Int) -> Float {
+        let fx = min(max(x - 0.5, 0), Double(scene.width - 2)), fy = min(max(y - 0.5, 0), Double(scene.height - 2))
+        let x0 = Int(fx), y0 = Int(fy)
+        let ax = Float(fx - Double(x0)), ay = Float(fy - Double(y0))
+        func v(_ xx: Int, _ yy: Int) -> Float { scene.data[(yy * scene.width + xx) * 3 + c] }
+        return (v(x0, y0) * (1 - ax) + v(x0 + 1, y0) * ax) * (1 - ay) + (v(x0, y0 + 1) * (1 - ax) + v(x0 + 1, y0 + 1) * ax) * ay
+    }
+    var rng = SplitMix64(seed: 42)
+    var inputs = [StackInput]()
+    let cfa = CFAPattern.rggb
+    let center = Vec2(Double(W) / 2, Double(H) / 2)
+    for k in 0..<frames {
+        let T = k == 0 ? Mat3.identity : Mat3.similarity(angle: (rng.nextDouble() * 2 - 1) * rotation * .pi / 180, scale: 1,
+                                                         translation: Vec2((rng.nextDouble() * 2 - 1) * shift, (rng.nextDouble() * 2 - 1) * shift), center: center)
+        guard let inv = T.inverse else { continue }
+        var mos = Mosaic(width: W, height: H, cfa: cfa)
+        var noiseRng = SplitMix64(seed: UInt64(1000 + k))
+        var noise = [Double](repeating: 0, count: W * H)
+        for j in 0..<(W * H) { noise[j] = noiseRng.gaussian() }
+        mos.data.withUnsafeMutableBufferPointer { db in
+            let d = db.baseAddress!
+            Parallel.bands(H) { rows in
+                for iy in rows {
+                    for ix in 0..<W {
+                        let c = cfa.color(ix, iy)
+                        var acc: Float = 0
+                        for (sx, sy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                            let p = inv.apply(Vec2(Double(ix) + sx, Double(iy) + sy))
+                            acc += sampleScene(2 * p.x, 2 * p.y, c)
+                        }
+                        var v = Double(acc / 4)
+                        v += (0.0002 * max(v, 0) + 0.0004 * 0.0004).squareRoot() * noise[iy * W + ix]
+                        d[iy * W + ix] = Float16(Float(min(1, v)))
+                    }
+                }
+            }
+        }
+        var info = decoded.info
+        info.id = "sim-\(k)"; info.fileName = "sim-\(k).raw"; info.width = W; info.height = H
+        inputs.append(StackInput(mosaic: mos, info: info))
+    }
+    var settings = StackSettings()
+    settings.scale = 2
+    settings.referenceIndex = 0
+    settings.verify = !noVerify
+    settings.removeMovingObjects = removeMoving
+    let t = Date()
+    let r = try StackPipeline().run(inputs, settings: settings) { _ in }
+    let o = r.outputRect
+    var gt = RGBImage(width: o.width, height: o.height)
+    for y in 0..<o.height { for x in 0..<o.width { for c in 0..<3 {
+        gt.data[(y * o.width + x) * 3 + c] = scene.data[(min(scene.height - 1, o.y + y) * scene.width + min(scene.width - 1, o.x + x)) * 3 + c]
+    } } }
+    let base = Demosaic.render(inputs[0].mosaic, scale: 2, rect: o)
+    print(String(format: "Merged %d frames in %.1f s → %d×%d · PSNR %.2f dB vs single frame upscaled %.2f dB · quality %d",
+                 r.mergedFrameCount, Date().timeIntervalSince(t), o.width, o.height, Synthetic.psnr(r.image, gt), Synthetic.psnr(base, gt), r.quality.score))
+    for (k, v) in r.timings.sorted(by: { $0.value > $1.value }).prefix(6) { print(String(format: "  %@ %.2f s", k, v)) }
+    for d in r.quality.details { print("  · \(d)") }
+    for f in r.frames where !f.kept { print("  ✗ \(f.name): \(f.reason ?? "")") }
+    if let i = args.firstIndex(of: "--crops"), i + 1 < args.count {
+        // single frame | merge | truth, around the most detailed tile, brightened
+        let size = 360
+        var best = (0, 0), bestE: Float = 0
+        for ty in stride(from: 0, to: o.height - size, by: size / 2) {
+            for tx in stride(from: 0, to: o.width - size, by: size / 2) {
+                var e: Float = 0
+                for y in stride(from: ty + 1, to: ty + size - 1, by: 3) { for x in stride(from: tx + 1, to: tx + size - 1, by: 3) {
+                    let a = gt.data[(y * o.width + x) * 3 + 1], b = gt.data[(y * o.width + x + 1) * 3 + 1]
+                    e += (a - b) * (a - b)
+                } }
+                if e > bestE { bestE = e; best = (tx, ty) }
+            }
+        }
+        let rect = PixelRect(x: best.0, y: best.1, width: size, height: size)
+        let parts = [base.cropped(rect), r.image.cropped(rect), gt.cropped(rect)]
+        let ex = ToneMap.autoExposure(parts[2], wb: decoded.info.whiteBalance)
+        var ppm = Data("P6\n\(size * 3) \(size)\n255\n".utf8)
+        let rows = parts.map { ToneMap.render8($0, color: decoded.info.color, exposure: ex) }
+        for y in 0..<size { for p in rows { ppm.append(contentsOf: p[(y * size * 3)..<((y + 1) * size * 3)]) } }
+        try ppm.write(to: URL(fileURLWithPath: args[i + 1]))
+        print("crops at \(rect): single frame | Lenticular | truth → \(args[i + 1])")
+    }
+}
+
 func runGPU() throws {
     #if canImport(LenticularKit)
     let (engine, status) = Engines.gpu()
@@ -324,6 +430,7 @@ do {
     case "info": try runInfo(Array(argv.dropFirst()))
     case "synthetic": try runSynthetic(Array(argv.dropFirst()))
     case "gpu": try runGPU()
+    case "simulate": try runSimulate(Array(argv.dropFirst()))
     case "version", "--version", "-v": print("Lenticular \(version) (FlashRaw \(RawDecoder.version))")
     default: print(usage)
     }

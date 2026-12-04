@@ -16,6 +16,7 @@ enum Demo {
 
     static var state: String { argument("--demo") ?? "welcome" }
     nonisolated(unsafe) static var didSetUp = false
+    nonisolated(unsafe) static var settingsWindow: NSWindow?
 
     @MainActor static func setUp(_ model: AppModel) {
         guard isOn, !didSetUp else { return }
@@ -52,13 +53,18 @@ enum Demo {
             job.startInMemory(inputs, settings: settings, allowGPU: Preferences.shared.useGPU)
             waitThenCapture(job)
         case "settings":
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                let main = mainWindow()
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                    let others = NSApp.windows.filter { $0.isVisible && $0 !== main && $0.frame.width > 300 }
-                    if let w = others.first { w.makeKeyAndOrderFront(nil); write(w) }
-                }
+            // a plain window hosting the settings (the Settings scene can't be opened reliably from a script)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let host = NSHostingController(rootView: SettingsView(tab: argument("--settings") ?? "general").preferredColorScheme(.dark))
+                let w = NSWindow(contentViewController: host)
+                w.title = "Settings"
+                w.styleMask = [.titled, .closable]
+                w.setContentSize(NSSize(width: 600, height: 520))
+                w.center()
+                w.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                settingsWindow = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { write(w) }
             }
         default:
             captureWindow(after: 3)

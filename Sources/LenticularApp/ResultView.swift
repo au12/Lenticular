@@ -38,7 +38,7 @@ struct ResultView: View {
         }
         .onAppear {
             celebrateFrom = Date()
-            if loupePoint == nil { loupePoint = CGPoint(x: 0.5, y: 0.45) }
+            if loupePoint == nil { loupePoint = result.bestLoupePoint }
         }
     }
 }

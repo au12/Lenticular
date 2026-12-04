@@ -98,7 +98,7 @@ jobs:
           shoot burst burst
           shoot processing processing
           shoot result result
-          shoot settings settings
+          shoot settings settings --settings debug
           /Applications/Lenticular.app/Contents/MacOS/Lenticular --render-animation "$PWD/out/animation" || true
           ls out/animation | wc -l
           python3 -m venv .venv && . .venv/bin/activate && pip install -q pillow

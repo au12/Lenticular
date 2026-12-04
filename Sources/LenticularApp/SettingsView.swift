@@ -7,11 +7,12 @@ import LenticularRaw
 import LenticularDebug
 
 struct SettingsView: View {
+    @State var tab = "general"
     var body: some View {
-        TabView {
-            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
-            OutputSettings().tabItem { Label("Output", systemImage: "square.and.arrow.down") }
-            DebugPane().tabItem { Label("Debug", systemImage: "ladybug") }
+        TabView(selection: $tab) {
+            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            OutputSettings().tabItem { Label("Output", systemImage: "square.and.arrow.down") }.tag("output")
+            DebugPane().tabItem { Label("Debug", systemImage: "ladybug") }.tag("debug")
         }
         .frame(width: 600, height: 520)
     }

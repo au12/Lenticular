@@ -14,6 +14,8 @@ public final class JobResult: @unchecked Sendable {
     public let orientation: Int
     public let elapsed: TimeInterval
     public let referenceMosaic: Mosaic
+    /// The most detailed spot, in normalised upright display coordinates.
+    public let bestLoupePoint: CGPoint
     private let lock = NSLock()
     private var full: RGBImage?
 
@@ -29,6 +31,9 @@ public final class JobResult: @unchecked Sendable {
         self.elapsed = elapsed
         self.referenceMosaic = referenceMosaic
         self.full = stack.image
+        let (su, sv) = Imaging.mostDetailed(stack.image)
+        let (u, v) = Imaging.displayPoint(su, sv, orientation: orientation)
+        self.bestLoupePoint = CGPoint(x: u, y: v)
     }
 
     public var megapixels: Double { Double(stack.image.width * stack.image.height) / 1e6 }
