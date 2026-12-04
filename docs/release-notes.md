@@ -10,7 +10,13 @@
 
 Lenticular is handheld multi-frame super-resolution for RAW bursts, on Apple silicon.
 
-Download **Lenticular.pkg** below and open it. It installs the app in /Applications and the `lenticular` command in /usr/local/bin, then opens Lenticular. (The package isn't notarized yet: if macOS won't open it, right-click it and choose Open.)
+Install or update from Terminal, with no Gatekeeper prompt:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/get.sh | bash
+```
+
+Or download **Lenticular.pkg** below (it isn't notarized: if macOS won't open it, use System Settings → Privacy & Security → Open Anyway). It installs the app in /Applications and the `lenticular` command in /usr/local/bin, then opens Lenticular. To remove everything: `curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/uninstall.sh | bash`.
 
 ### What it does
 - Drop 8–20 handheld RAW frames (Canon CR3 and CR2, and most other formats through FlashRaw); get one image with up to twice the linear resolution

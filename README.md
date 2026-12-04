@@ -39,14 +39,31 @@
   <img src="docs/screenshots/welcome.png" alt="Welcome screen" width="49%">
 </p>
 
-## Install
+## Install and update
 
-1. Download **[Lenticular.pkg](https://github.com/au12/Lenticular/releases/latest)** and open it.
-2. Click through the installer. It puts Lenticular in /Applications and the `lenticular` command in /usr/local/bin, then opens the app.
+Paste this into Terminal. It downloads the latest installer and opens it, with no Gatekeeper warning (run it again any time to update; it quits Lenticular first):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/get.sh | bash
+```
+
+Add `-s -- --silent` after `bash` to install without the installer window (Terminal asks for your password).
+
+The installer puts Lenticular in /Applications and the `lenticular` command in /usr/local/bin, then opens the app.
 
 <p align="center"><img src="docs/screenshots/installer.png" alt="The installer" width="560"></p>
 
-The package is not notarized yet: if macOS says it can't check it, right-click the .pkg and choose **Open**.
+Or **[download Lenticular.pkg](https://github.com/au12/Lenticular/releases/download/latest/Lenticular.pkg)** in a browser. Lenticular isn't signed by a paid Apple Developer account, so macOS will say *"Lenticular.pkg" Not Opened*. Click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway** next to Lenticular.pkg, and confirm. You only do this once.
+
+Building from source: `./install.sh` (Xcode or the Command Line Tools, plus Rust) builds the same package and opens it.
+
+### Uninstall
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/uninstall.sh | bash
+```
+
+Removes the app, the command, settings, debug logs and the installer receipts. Your RAW files and saved merges stay put.
 
 ## Using it
 
