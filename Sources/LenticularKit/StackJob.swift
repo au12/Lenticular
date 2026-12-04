@@ -13,15 +13,23 @@ public final class JobResult: @unchecked Sendable {
     public let exposure: Float
     public let orientation: Int
     public let elapsed: TimeInterval
-    public let referenceMosaic: Mosaic
+    /// Size of the merged image (it may already have been released from memory).
+    public let width: Int
+    public let height: Int
+    public let sourceWidth: Int
+    public let sourceHeight: Int
     /// The most detailed spot, in normalised upright display coordinates.
     public let bestLoupePoint: CGPoint
     private let lock = NSLock()
     private var full: RGBImage?
+    private var referenceMosaic: Mosaic?
 
     init(stack: StackResult, merged: CGImage, before: CGImage, trust: CGImage?, outputs: [URL], exposure: Float,
          orientation: Int, elapsed: TimeInterval, referenceMosaic: Mosaic) {
-        self.stack = stack
+        // keep the big pixels in one place only, so releasing them really frees the memory
+        var light = stack
+        light.image = RGBImage(width: 1, height: 1)
+        self.stack = light
         self.merged = merged
         self.before = before
         self.trust = trust
@@ -29,6 +37,10 @@ public final class JobResult: @unchecked Sendable {
         self.exposure = exposure
         self.orientation = orientation
         self.elapsed = elapsed
+        self.width = stack.image.width
+        self.height = stack.image.height
+        self.sourceWidth = referenceMosaic.width
+        self.sourceHeight = referenceMosaic.height
         self.referenceMosaic = referenceMosaic
         self.full = stack.image
         let (su, sv) = Imaging.mostDetailed(stack.image)
@@ -36,28 +48,31 @@ public final class JobResult: @unchecked Sendable {
         self.bestLoupePoint = CGPoint(x: u, y: v)
     }
 
-    public var megapixels: Double { Double(stack.image.width * stack.image.height) / 1e6 }
-    public var sourceMegapixels: Double { Double(referenceMosaic.width * referenceMosaic.height) / 1e6 }
+    public var megapixels: Double { Double(width * height) / 1e6 }
+    public var sourceMegapixels: Double { Double(sourceWidth * sourceHeight) / 1e6 }
+
+    /// Whether 100% crops are still available (the pixels of older merges are released).
+    public var hasFullImage: Bool { lock.lock(); defer { lock.unlock() }; return full != nil }
 
     /// 100% crops of the merge and of the reference frame around a normalised display point.
     public func loupe(u: Double, v: Double, size: Int) -> (merged: CGImage?, before: CGImage?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let img = full else { return (nil, nil) }
+        guard let img = full, let mosaic = referenceMosaic else { return (nil, nil) }
         let (su, sv) = Imaging.sensorPoint(u, v, orientation: orientation)
         let w = min(size, img.width), h = min(size, img.height)
         let cx = Int(su * Double(img.width)) - w / 2, cy = Int(sv * Double(img.height)) - h / 2
         let r = PixelRect(x: max(0, min(img.width - w, cx)), y: max(0, min(img.height - h, cy)), width: w, height: h)
         let crop = img.cropped(r)
         let o = stack.outputRect
-        let ref = Demosaic.render(referenceMosaic, scale: stack.scale, rect: PixelRect(x: o.x + r.x, y: o.y + r.y, width: w, height: h))
+        let ref = Demosaic.render(mosaic, scale: stack.scale, rect: PixelRect(x: o.x + r.x, y: o.y + r.y, width: w, height: h))
         return (Imaging.render(crop, color: stack.color, exposure: exposure, orientation: orientation),
                 Imaging.render(ref, color: stack.color, exposure: exposure, orientation: orientation))
     }
 
     /// Frees the full-resolution pixels (previews stay).
     public func releaseFullImage() {
-        lock.lock(); full = nil; lock.unlock()
+        lock.lock(); full = nil; referenceMosaic = nil; lock.unlock()
     }
 }
 
@@ -147,7 +162,9 @@ public final class StackJob: ObservableObject, Identifiable {
                         self.detail = p.detail
                     }
                 }
+                let engineUsed = engine.name
                 await MainActor.run {
+                    self.engineName = engineUsed
                     for f in result.frames where f.index < order.count {
                         self.frameStates[order[f.index]] = f.kept ? .aligned : .rejected(f.reason ?? "Left out")
                     }
@@ -228,7 +245,9 @@ public final class StackJob: ObservableObject, Identifiable {
                     }
                 }
                 let jr = StackJob.makeResult(result, reference: inputs[result.referenceIndex], outputs: [], elapsed: Date().timeIntervalSince(startedAt))
+                let engineUsed = engine.name
                 await MainActor.run {
+                    self.engineName = engineUsed
                     for f in result.frames where f.index < self.frameStates.count {
                         self.frameStates[f.index] = f.kept ? .aligned : .rejected(f.reason ?? "Left out")
                     }

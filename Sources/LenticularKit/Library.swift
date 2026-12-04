@@ -203,6 +203,8 @@ public final class AppModel: ObservableObject {
         burst.job = job
         job.onFinish = { [weak self, weak burst] j in
             guard let self, let burst else { return }
+            // only the newest merge keeps its full-size pixels for the loupe
+            for other in self.bursts where other.id != burst.id { other.job?.result?.releaseFullImage() }
             self.onJobFinished?(burst, j)
             self.startNext()
         }

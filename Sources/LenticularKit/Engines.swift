@@ -39,7 +39,58 @@ public enum Engines {
     }
 
     public static func best(allowGPU: Bool) -> MergeEngine {
-        if allowGPU, let e = gpu().engine { return e }
+        if allowGPU, let e = gpu().engine { return FallbackMergeEngine(primary: e) }
         return CPUMergeEngine()
     }
+}
+
+/// The GPU engine with the CPU behind it: if a GPU render fails (a buffer too large for this Mac,
+/// a command buffer error), the same render runs on the CPU instead of failing the merge.
+public final class FallbackMergeEngine: MergeEngine {
+    let primary: MergeEngine
+    let fallback = CPUMergeEngine()
+    private(set) var usedFallback = false
+
+    public init(primary: MergeEngine) { self.primary = primary }
+
+    public var name: String { usedFallback ? "\(fallback.name), after a GPU error" : primary.name }
+
+    public func render(frames: [MergeFrame], precision: PrecisionMap, settings: MergeSettings, rect: PixelRect, defects: DefectMap?,
+                       progress: @escaping (Double) -> Void, cancelled: @escaping () -> Bool) throws -> RGBImage {
+        if !usedFallback {
+            do {
+                return try primary.render(frames: frames, precision: precision, settings: settings, rect: rect, defects: defects,
+                                          progress: progress, cancelled: cancelled)
+            } catch let e as StackError where e == .cancelled {
+                throw e
+            } catch {
+                Diagnostics.log(.error, "GPU merge failed (\(error)); merging on the CPU")
+                Diagnostics.event("gpu.fallback", ["error": .string(String(describing: error))])
+                usedFallback = true
+                primary.finish()
+            }
+        }
+        return try fallback.render(frames: frames, precision: precision, settings: settings, rect: rect, defects: defects,
+                                   progress: progress, cancelled: cancelled)
+    }
+
+    public func renderPatches(frames: [MergeFrame], precision: PrecisionMap, settings: MergeSettings, rects: [PixelRect], defects: DefectMap?,
+                              progress: @escaping (Double) -> Void, cancelled: @escaping () -> Bool) throws -> [RGBImage] {
+        if !usedFallback {
+            do {
+                return try primary.renderPatches(frames: frames, precision: precision, settings: settings, rects: rects, defects: defects,
+                                                 progress: progress, cancelled: cancelled)
+            } catch let e as StackError where e == .cancelled {
+                throw e
+            } catch {
+                Diagnostics.log(.error, "GPU patch merge failed (\(error)); merging on the CPU")
+                usedFallback = true
+                primary.finish()
+            }
+        }
+        return try fallback.renderPatches(frames: frames, precision: precision, settings: settings, rects: rects, defects: defects,
+                                          progress: progress, cancelled: cancelled)
+    }
+
+    public func finish() { primary.finish() }
 }

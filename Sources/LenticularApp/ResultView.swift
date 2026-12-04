@@ -134,7 +134,7 @@ struct ReportPanel: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                     stat("Frames", "\(result.stack.mergedFrameCount) of \(job.frames.count) merged")
                     stat("Scale", String(format: "%.2g× (advisor: %.2g×)", result.stack.scale, result.stack.advice.recommended))
-                    stat("Size", "\(result.stack.image.width) × \(result.stack.image.height)")
+                    stat("Size", "\(result.width) × \(result.height)")
                     stat("Hand shake", shake)
                     stat("Time", "\(result.elapsed.clock) · \(job.engineName)")
                 }
@@ -175,9 +175,14 @@ struct ReportPanel: View {
                         Spacer()
                         Text("click the image").font(.caption).foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
-                        LoupeTile(image: loupe.0 == nil ? nil : loupe.1, label: "Single frame")
-                        LoupeTile(image: loupe.0, label: "Lenticular")
+                    if result.hasFullImage {
+                        HStack(spacing: 8) {
+                            LoupeTile(image: loupe.0 == nil ? nil : loupe.1, label: "Single frame")
+                            LoupeTile(image: loupe.0, label: "Lenticular")
+                        }
+                    } else {
+                        Text("To keep memory free, 100% crops are kept for the latest merge only. Open the saved file to look closer.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Toggle("Show where frames were rejected", isOn: $prefs.showTrust).toggleStyle(.switch).font(.callout)
