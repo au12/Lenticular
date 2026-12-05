@@ -13,6 +13,8 @@ cliDependencies.append("LenticularKit")
 
 var products: [Product] = [
     .executable(name: "lenticular", targets: ["LenticularCLI"]),
+    // The engine for other packages (the Linux server in server/ uses it).
+    .library(name: "LenticularEngine", targets: ["LenticularCore", "LenticularRaw"]),
 ]
 
 var targets: [Target] = [

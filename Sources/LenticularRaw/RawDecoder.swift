@@ -250,6 +250,49 @@ public enum RawDecoder {
         return Data(bytes: bytes, count: len)
     }
 
+    /// What a library scan needs from one file.
+    public struct ScanResult: Sendable {
+        public var info: FrameInfo
+        /// A camera-rendered JPEG preview, if the file has one.
+        public var preview: Data?
+        /// EXIF orientation to apply to the preview's pixels (1 = as stored).
+        public var previewOrientation: Int
+    }
+
+    /// Metadata and the smallest JPEG preview whose long side is at least `minPreviewSide` pixels
+    /// (the largest when none is that big), from a single open of the file.
+    public static func scan(_ url: URL, minPreviewSide: Int) throws -> ScanResult {
+        let f = try open(url)
+        defer { flashraw_file_free(f) }
+        let info = metadata(f, url: url)
+        var best = -1, bestSide = 0
+        for i in 0..<flashraw_file_preview_count(f) {
+            var p = flashraw_preview_info()
+            p.size = UInt32(MemoryLayout<flashraw_preview_info>.size)
+            guard flashraw_file_preview_info(f, i, &p) == 0, p.encoding == Int32(FLASHRAW_PREVIEW_JPEG.rawValue) else { continue }
+            let side = Int(max(p.width, p.height))
+            let better: Bool
+            if best < 0 {
+                better = true
+            } else if bestSide >= minPreviewSide {
+                better = side >= minPreviewSide && side < bestSide
+            } else {
+                better = side > bestSide
+            }
+            if better { best = i; bestSide = side }
+        }
+        var data: Data?
+        var orientation = 1
+        if best >= 0 {
+            var p = flashraw_preview_info()
+            p.size = UInt32(MemoryLayout<flashraw_preview_info>.size)
+            if flashraw_file_preview_info(f, best, &p) == 0 { orientation = Int(p.orientation) }
+            var len = 0
+            if let bytes = flashraw_file_preview_bytes(f, best, &len), len > 0 { data = Data(bytes: bytes, count: len) }
+        }
+        return ScanResult(info: info, preview: data, previewOrientation: (1...8).contains(orientation) ? orientation : 1)
+    }
+
     /// EXIF of the original as a TIFF stream (for carrying metadata into exports).
     public static func exif(_ url: URL) -> Data? {
         guard let f = try? open(url) else { return nil }

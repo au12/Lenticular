@@ -1,0 +1,13 @@
+.git
+.github
+.build
+server/.build
+build
+dist
+out
+Vendor
+docs
+*.dmg
+*.pkg
+**/.DS_Store
+**/*.swp

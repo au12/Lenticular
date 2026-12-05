@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/au12/Lenticular/releases/latest"><b>Download Lenticular.pkg</b></a> ·
   macOS 14+ on Apple silicon ·
+  <a href="#self-hosting-docker-and-unraid">Docker / Unraid (web UI, NVIDIA GPU)</a> ·
   <a href="#shooting-for-lenticular">How to shoot</a> ·
   <a href="#troubleshooting-and-diagnostics">Diagnostics</a>
 </p>
@@ -65,6 +66,79 @@ curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/uninstall.sh |
 ```
 
 Removes the app, the command, settings, debug logs and the installer receipts. Your RAW files and saved merges stay put.
+
+## Self-hosting (Docker and Unraid)
+
+The same engine runs on a Linux server with a web UI: browse your RAW library, open a burst, merge it, and compare the result with a single frame at 100%, from any browser or phone. Merges run on the CPU, or on an NVIDIA GPU (CUDA), which Lenticular checks against the CPU at start-up before trusting it; if the GPU has any problem, the merge finishes on the CPU.
+
+<p align="center">
+  <img src="docs/screenshots/web-burst.png" alt="A burst in the web UI: frames, merge settings and formats" width="49%">
+  <img src="docs/screenshots/web-result.png" alt="A result at 100%, single frame on the left, the merge on the right" width="49%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/web-library-phone.png" alt="The library on a phone" width="24%">
+  <img src="docs/screenshots/web-merges-phone.png" alt="Merges on a phone" width="24%">
+  <img src="docs/screenshots/web-result-phone.png" alt="A result on a phone" width="24%">
+</p>
+
+**Image:** `ghcr.io/au12/lenticular:latest` (x86-64; one image for CPU and NVIDIA). Port 8090.
+
+| Path | |
+|---|---|
+| `/photos` | Your RAW files. Read-only is fine. |
+| `/output` | Merged files, in the same folder layout as the library (or all together, or next to the RAW files: Settings). |
+| `/config` | Settings, merge history, thumbnails, the zoomable previews of recent merges. |
+
+### Unraid
+
+1. Download the template into your user templates (in the Unraid terminal):
+   ```bash
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-lenticular.xml https://raw.githubusercontent.com/au12/lenticular/main/unraid/lenticular.xml
+   ```
+2. **Docker → Add Container**, pick **lenticular** under *Template*, set the photo, output and config paths, **Apply**.
+3. **NVIDIA GPU** (optional): install the *Nvidia Driver* plugin, switch the template to **Advanced View**, add `--runtime=nvidia` to **Extra Parameters**, and put your GPU's UUID (from the plugin's page) or `all` in **NVIDIA GPU**. **Settings** in the web UI shows the card, its memory and the self-test once it's up. A 4 GB card is enough: frames go to the GPU in bands when a burst doesn't fit.
+
+### Docker Compose
+
+```yaml
+services:
+  lenticular:
+    image: ghcr.io/au12/lenticular:latest
+    container_name: lenticular
+    ports: ["8090:8090"]
+    environment:
+      PUID: 1000          # the files Lenticular writes belong to this user and group
+      PGID: 1000
+      TZ: America/New_York
+    volumes:
+      - /srv/photos:/photos:ro
+      - /srv/photos/Lenticular:/output
+      - ./lenticular:/config
+    restart: unless-stopped
+    # NVIDIA GPU (needs the NVIDIA Container Toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+```
+
+| Variable | Default | |
+|---|---|---|
+| `PUID`, `PGID` | 99, 100 | Owner of the files Lenticular writes (Unraid's nobody:users). |
+| `UMASK` | 022 | Permissions mask for new files. |
+| `LENTICULAR_GPU` | auto | `off` merges on the CPU even when there's a GPU. |
+| `NVIDIA_VISIBLE_DEVICES` | all | Which GPU, with the NVIDIA runtime. |
+| `LENTICULAR_PORT` | 8090 | Port inside the container. |
+| `TZ` | UTC | Capture times are shown in this time zone. |
+
+### Using the web UI
+
+- **Library** shows your folders. Opening one reads each RAW file's embedded preview once (cached in `/config`) and groups the frames into bursts, as the Mac app does. **Merge** on a burst starts it with your default settings; **Open** lets you leave frames out, pick the reference, split or join bursts, and choose resolution, sharpening, crop and formats first.
+- **Merges** lists what's running and queued (one at a time; each merge runs in its own process, so memory goes back to the system afterwards) and everything finished. A finished merge opens in the viewer: drag the divider to compare with the reference frame (demosaiced at the same scale, with the same sharpening), Fit / 100% / 200%, pinch or scroll to zoom, and the trust overlay shows where frames were left out. Download the files, or export another format later.
+- **Settings** holds the defaults, where files go, the GPU and how many merges keep their zoomable previews.
+- **From Hyperfocal:** set `HYPERFOCAL_LENTICULAR_URL` in [Hyperfocal](https://github.com/au12/Hyperfocal) to Lenticular's address and its photo menu gets *Send to Lenticular* for a burst. Map the same photo share into both containers; Lenticular matches the paths even when the two mount it at different depths.
+
+There's no login: keep it on your LAN or behind your reverse proxy's authentication. A merge of 22 frames from a 30 MP camera at 2× used 4 GB of memory and took 12 minutes on 2 CPU cores, 7 of them in the merge itself; that's the part the GPU takes over (alignment stays on the CPU), and more cores speed up both.
 
 ## Using it
 
@@ -158,8 +232,17 @@ swift test                 # engine tests (also run on Linux)
 | `LenticularApp` | The SwiftUI app. |
 | `LenticularDebug` | Debug mode and the diagnostics bundle (removable). |
 | `LenticularCLI` | The `lenticular` command. |
+| `server/` | The Linux server (its own package): Hummingbird web server and API, worker processes, the CUDA merge (`LenticularCUDA`: the kernel is compiled at run time by NVRTC, and tested on the CPU), and the web UI in `web/`. |
 
-CI (GitHub Actions, Apple silicon) runs the tests, builds the app and the installer, installs it like a user would, checks the Metal merge against the CPU, takes the screenshots above and publishes the package.
+CI (GitHub Actions, Apple silicon) runs the tests, builds the app and the installer, installs it like a user would, checks the Metal merge against the CPU, takes the screenshots above and publishes the package. On Linux it runs the engine and server tests (the CUDA kernel compiled for the CPU and checked against the CPU merge, and compiled by NVRTC for real GPUs), builds the Docker image, smoke-tests it and publishes it to GHCR.
+
+The server builds on Linux with Swift 6.1, libturbojpeg and Rust:
+
+```bash
+scripts/build_flashraw.sh
+cd server && swift build -c release && swift test
+LENTICULAR_PHOTOS=~/Pictures LENTICULAR_OUTPUT=/tmp/out LENTICULAR_CONFIG=/tmp/conf .build/release/lenticular-server
+```
 
 ## Credits
 

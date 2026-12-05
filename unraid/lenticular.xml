@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Lenticular</Name>
+  <Repository>ghcr.io/au12/lenticular:latest</Repository>
+  <Registry>https://github.com/au12/lenticular/pkgs/container/lenticular</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/au12/lenticular/issues</Support>
+  <Project>https://github.com/au12/lenticular</Project>
+  <Overview>Lenticular merges handheld RAW bursts (8 or more shots of the same scene) into one image with real extra detail: up to twice the resolution, less noise, no aliasing. It's the engine of the Lenticular Mac app with a web UI: browse your RAW library, pick a burst, merge, and compare the result with a single frame at 100%. Output is DNG (editable like a RAW in Lightroom, DxO, Capture One, darktable), TIFF, EXR or JPEG.&#xD;
+&#xD;
+Merges run on the CPU, or on an NVIDIA GPU: install the Nvidia Driver plugin, add --runtime=nvidia to Extra Parameters (switch on Advanced View) and set NVIDIA GPU to your card's UUID or all. Lenticular checks the GPU against the CPU at start-up and falls back to the CPU on any problem.&#xD;
+&#xD;
+The photo library can be mapped read-only. Hyperfocal can send bursts here with its "Send to Lenticular" action.</Overview>
+  <Category>MediaApp:Photos Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8090]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/au12/lenticular/main/unraid/lenticular.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/au12/lenticular/main/docs/icon-512.png</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>GPU merging (optional): the Nvidia Driver plugin, and --runtime=nvidia in Extra Parameters.</Requires>
+  <Config Name="Web UI" Target="8090" Default="8090" Mode="tcp" Description="Port of the web UI." Type="Port" Display="always" Required="true" Mask="false">8090</Config>
+  <Config Name="Photos (RAW library)" Target="/photos" Default="/mnt/user/Photos/" Mode="ro" Description="Your RAW files. Read-only is fine. Map the same share Hyperfocal uses and its Send to Lenticular finds the files automatically." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Photos/</Config>
+  <Config Name="Output" Target="/output" Default="/mnt/user/Photos/Lenticular/" Mode="rw" Description="Where merged images are saved, in the same folder layout as the library (changeable in Settings)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Photos/Lenticular/</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/lenticular/" Mode="rw" Description="Settings, merge history, thumbnails and viewer previews." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/lenticular/</Config>
+  <Config Name="NVIDIA GPU" Target="NVIDIA_VISIBLE_DEVICES" Default="all" Mode="" Description="GPU UUID from the Nvidia Driver plugin, or all. Only used with --runtime=nvidia in Extra Parameters." Type="Variable" Display="always" Required="false" Mask="false">all</Config>
+  <Config Name="Use the GPU" Target="LENTICULAR_GPU" Default="auto|off" Mode="" Description="auto: merge on a verified NVIDIA GPU when there is one. off: always the CPU." Type="Variable" Display="advanced" Required="false" Mask="false">auto</Config>
+  <Config Name="NVIDIA capabilities" Target="NVIDIA_DRIVER_CAPABILITIES" Default="compute,utility" Mode="" Description="Leave as is." Type="Variable" Display="advanced" Required="false" Mask="false">compute,utility</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User that owns the files Lenticular writes (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group that owns the files Lenticular writes (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="022" Mode="" Description="Permissions mask for new files." Type="Variable" Display="advanced" Required="false" Mask="false">022</Config>
+</Container>
