@@ -26,9 +26,12 @@ public final class JobResult: @unchecked Sendable {
 
     init(stack: StackResult, merged: CGImage, before: CGImage, trust: CGImage?, outputs: [URL], exposure: Float,
          orientation: Int, elapsed: TimeInterval, referenceMosaic: Mosaic) {
-        // keep the big pixels in one place only, so releasing them really frees the memory
+        // keep the big pixels in one place only, so releasing them really frees the memory (and
+        // drop what only the merge needed: every frame's motion field is a few hundred megabytes)
         var light = stack
         light.image = RGBImage(width: 1, height: 1)
+        light.flows = [:]
+        light.transforms = [:]
         self.stack = light
         self.merged = merged
         self.before = before

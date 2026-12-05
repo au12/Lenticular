@@ -91,6 +91,7 @@ public final class Preferences: ObservableObject {
     @Published public var useGPU: Bool { didSet { d.set(useGPU, forKey: "useGPU") } }
     @Published public var dropBlurry: Bool { didSet { d.set(dropBlurry, forKey: "dropBlurry") } }
     @Published public var removeMoving: Bool { didSet { d.set(removeMoving, forKey: "removeMoving") } }
+    @Published public var smoothMotion: Bool { didSet { d.set(smoothMotion, forKey: "smoothMotion") } }
     @Published public var verify: Bool { didSet { d.set(verify, forKey: "verify") } }
     @Published public var sharpen: SharpenChoice { didSet { d.set(sharpen.rawValue, forKey: "sharpen") } }
     @Published public var openAfter: Bool { didSet { d.set(openAfter, forKey: "openAfter") } }
@@ -108,6 +109,7 @@ public final class Preferences: ObservableObject {
         useGPU = d.object(forKey: "useGPU") as? Bool ?? true
         dropBlurry = d.object(forKey: "dropBlurry") as? Bool ?? true
         removeMoving = d.object(forKey: "removeMoving") as? Bool ?? false
+        smoothMotion = d.object(forKey: "smoothMotion") as? Bool ?? false
         verify = d.object(forKey: "verify") as? Bool ?? true
         sharpen = SharpenChoice(rawValue: d.string(forKey: "sharpen") ?? "") ?? .natural
         openAfter = d.object(forKey: "openAfter") as? Bool ?? false

@@ -6,7 +6,7 @@ import LenticularDebug
 import LenticularKit
 #endif
 
-let version = "1.2.0"
+let version = "1.4.0"
 
 func eprint(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
@@ -30,6 +30,7 @@ STACK OPTIONS
   --min-frames N        frames that must cover every kept pixel
   --keep-blurry         don't drop soft frames
   --remove-moving       erase passers-by (compare against the burst's consensus)
+  --smooth-motion       blend flowing water and other continuous motion like a long exposure
   --no-crop             keep the reference frame's full area
   --no-verify           skip the verify-and-repair pass
   --sharpen N           capture sharpening: 0 off, 1 natural (default), up to 1.5
@@ -40,6 +41,7 @@ TESTING AIDS
   --compare FILE.ppm    write single frame | merge crops (top) and both sharpened (bottom)
   --compare-center LIST "x,y;x,y" as fractions of the output, or raw pixels of the reference
   --no-dense            tile alignment only (no per-pixel refinement)
+  --dump DIR            write intermediate maps (trust, motion) as Float32 files
 """
 
 func collectFiles(_ paths: [String]) -> [URL] {
@@ -150,6 +152,7 @@ func runStack(_ args: [String]) throws {
         case "--min-frames": settings.minimumFrames = Int(try next())
         case "--keep-blurry": settings.dropBlurryFrames = false
         case "--remove-moving": settings.removeMovingObjects = true
+        case "--smooth-motion": settings.smoothMotion = true
         case "--no-crop": settings.crop = false
         case "--no-verify": settings.verify = false
         case "--debug": DebugRecorder.shared.start()
@@ -167,6 +170,14 @@ func runStack(_ args: [String]) throws {
                 return v.count == 2 ? (v[0], v[1]) : nil
             }
         case "--no-dense": settings.denseAlignment = false
+        case "--dump":
+            // intermediate maps as raw little-endian Float32, named name-WxH.f32 (testing)
+            let dir = URL(fileURLWithPath: try next(), isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            Diagnostics.planeDump = { name, w, h, values in
+                let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
+                try? data.write(to: dir.appendingPathComponent("\(name)-\(w)x\(h).f32"))
+            }
         case "--compare-sharpen": compareSharpen = Float(try next()) ?? 1
         case "--deadband": settings.flowDeadband = Float(try next()) ?? settings.flowDeadband
         case "--sharpen": settings.sharpen = Float(try next()) ?? 0
@@ -348,6 +359,7 @@ func runSynthetic(_ args: [String]) throws {
     var noDense = false
     var deadbandOverride: Float? = nil
     var noCA = false, noFalseColor = false
+    var smoothMotion = false
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -369,6 +381,17 @@ func runSynthetic(_ args: [String]) throws {
         case "--deadband": i += 1; deadbandOverride = Float(args[i])
         case "--no-ca": noCA = true
         case "--no-false-color": noFalseColor = true
+        case "--smooth-motion": smoothMotion = true
+        case "--water": spec.water = true
+        case "--clouds": spec.cloudDrift = 0.04
+        case "--dump":
+            i += 1
+            let dir = URL(fileURLWithPath: args[i], isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            Diagnostics.planeDump = { name, w, h, values in
+                let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
+                try? data.write(to: dir.appendingPathComponent("\(name)-\(w)x\(h).f32"))
+            }
         default: throw CLIError(description: "unknown option \(args[i])")
         }
         i += 1
@@ -388,6 +411,7 @@ func runSynthetic(_ args: [String]) throws {
     if let d = deadbandOverride { settings.flowDeadband = d }
     settings.correctChromaticAberration = !noCA
     settings.suppressFalseColor = !noFalseColor
+    settings.smoothMotion = smoothMotion
     let progress = ProgressPrinter()
     let t = Date()
     let result = try StackPipeline().run(inputs, settings: settings) { progress.update($0) }

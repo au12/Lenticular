@@ -81,6 +81,11 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(p.aspect(frameAspect: 2.0 / 3)!, 3.0 / 4, accuracy: 1e-9)       // portrait frame
         XCTAssertNil(Formats.parse(["heic"]))
         XCTAssertEqual(Formats.parse(["jpeg", "dng", "dng"]), [.dng, .jpeg])
+        // the long-exposure option: off unless asked for, and carried into the engine's settings
+        XCTAssertFalse(o.smoothMotion)
+        XCTAssertFalse(o.stackSettings(first: nil).smoothMotion)
+        let smooth = try JSONDecoder().decode(MergeOptions.self, from: Data(#"{"smoothMotion":true}"#.utf8))
+        XCTAssertTrue(smooth.stackSettings(first: nil).smoothMotion)
     }
 
     func testJPEGRoundTripAndOrientation() throws {

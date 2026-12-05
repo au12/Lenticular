@@ -124,8 +124,13 @@ public enum ToneMap {
         return min(4, max(0.25, 0.16 / med))
     }
 
-    /// Renders camera RGB to 8-bit interleaved RGB for display.
-    public static func render8(_ img: RGBImage, color: CameraColor, space: ColorSpace = .sRGB, exposure: Float? = nil) -> [UInt8] {
+    /// Renders camera RGB to 8-bit interleaved RGB for display (previews, JPEG).
+    ///
+    /// A merge is far cleaner than a single frame: smooth skies and calm water have too little noise
+    /// left to hide 8-bit steps, so they would show as bands. A dither of about one step (triangular,
+    /// tied to the pixel's position so every render of a pixel matches) breaks them up.
+    public static func render8(_ img: RGBImage, color: CameraColor, space: ColorSpace = .sRGB, exposure: Float? = nil,
+                               dither: Bool = true) -> [UInt8] {
         let M = color.cameraToRGB(space)
         let wb = color.whiteBalance
         let e = exposure ?? autoExposure(img, wb: wb)
@@ -137,13 +142,27 @@ public enum ToneMap {
                 Parallel.bands(n, minBand: 4096) { range in
                     for i in range {
                         let (r, g, b) = M.apply(s[i * 3] * wb[0] * e, s[i * 3 + 1] * wb[1] * e, s[i * 3 + 2] * wb[2] * e)
-                        d[i * 3] = UInt8(sRGBEncode(curve(r)) * 255 + 0.5)
-                        d[i * 3 + 1] = UInt8(sRGBEncode(curve(g)) * 255 + 0.5)
-                        d[i * 3 + 2] = UInt8(sRGBEncode(curve(b)) * 255 + 0.5)
+                        let vr = sRGBEncode(curve(r)) * 255, vg = sRGBEncode(curve(g)) * 255, vb = sRGBEncode(curve(b)) * 255
+                        if dither {
+                            d[i * 3] = quantize(vr + triangular(i, 0))
+                            d[i * 3 + 1] = quantize(vg + triangular(i, 1))
+                            d[i * 3 + 2] = quantize(vb + triangular(i, 2))
+                        } else {
+                            d[i * 3] = quantize(vr); d[i * 3 + 1] = quantize(vg); d[i * 3 + 2] = quantize(vb)
+                        }
                     }
                 }
             }
         }
         return out
+    }
+
+    @inlinable static func quantize(_ v: Float) -> UInt8 { UInt8(max(0, min(255, (v + 0.5).rounded(.down)))) }
+
+    /// Triangular noise in (-1, 1) from a pixel index and channel (a stateless hash).
+    @inlinable static func triangular(_ i: Int, _ c: Int) -> Float {
+        var h = UInt32(truncatingIfNeeded: i &* 3 &+ c) &* 0x9E37_79B1
+        h ^= h >> 15; h = h &* 0x85EB_CA77; h ^= h >> 13; h = h &* 0xC2B2_AE3D; h ^= h >> 16
+        return Float(h & 0xFFFF) / 65536 + Float(h >> 16) / 65536 - 1
     }
 }

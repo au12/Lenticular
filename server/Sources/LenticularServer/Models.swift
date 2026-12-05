@@ -13,6 +13,7 @@ struct MergeOptions: Codable, Equatable, Sendable {
     var sharpen = "natural"
     var crop = "original"
     var removeMoving = false
+    var smoothMotion = false
     var dropBlurry = true
     var verify = true
 
@@ -25,6 +26,7 @@ struct MergeOptions: Codable, Equatable, Sendable {
         sharpen = try c.decodeIfPresent(String.self, forKey: .sharpen) ?? sharpen
         crop = try c.decodeIfPresent(String.self, forKey: .crop) ?? crop
         removeMoving = try c.decodeIfPresent(Bool.self, forKey: .removeMoving) ?? removeMoving
+        smoothMotion = try c.decodeIfPresent(Bool.self, forKey: .smoothMotion) ?? smoothMotion
         dropBlurry = try c.decodeIfPresent(Bool.self, forKey: .dropBlurry) ?? dropBlurry
         verify = try c.decodeIfPresent(Bool.self, forKey: .verify) ?? verify
     }
@@ -70,6 +72,7 @@ struct MergeOptions: Codable, Equatable, Sendable {
         }
         s.dropBlurryFrames = dropBlurry
         s.removeMovingObjects = removeMoving
+        s.smoothMotion = smoothMotion
         s.verify = verify
         s.sharpen = sharpenStrength
         return s

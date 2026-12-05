@@ -1,12 +1,11 @@
-**Lenticular 1.3** — on your server too: a web UI, Docker and Unraid, and NVIDIA GPUs.
+**Lenticular 1.4** — clean skies and water, and moving water like a long exposure.
 
 ### What's new
-- **Self-hosted, with a web UI.** The same engine runs in a Docker container (`ghcr.io/au12/lenticular`) with a web UI for desktop and phone: browse your RAW library, open a burst, leave out frames or pick the reference, split or join bursts, merge, and compare the result with the reference frame at 100% in a zoomable viewer (with the trust overlay). Merges queue up and run one at a time, each in its own process, so a crash or a memory spike never takes the server down.
-- **NVIDIA GPUs.** The merge runs on NVIDIA GPUs through CUDA: the kernel is compiled when needed for whatever card is there (Maxwell to Blackwell) and checked against the CPU merge before it's trusted, and any GPU problem finishes the merge on the CPU. Frames go to the GPU in bands holding only the rows each part of the image needs, so a 4 GB card merges bursts bigger than its memory.
-- **Unraid template**, with the NVIDIA runtime set-up explained. Files are written as PUID:PGID with your UMASK, and the photo library can stay read-only.
-- **Send to Lenticular from Hyperfocal.** Selected frames or a whole series open in Lenticular, ready to merge; the two containers can mount the share at different paths.
-- On Linux: JPEG export with the reference frame's EXIF, resumable downloads, and exporting more formats of a finished merge later.
-- The Mac app is unchanged apart from the version.
+- **Smooth moving water.** A new option in the merge settings (Mac and web UI; `--smooth-motion` on the command line): water, waves, spray and leaves that keep moving through the whole burst blend into the silky look of a slow shutter, like a waterfall shot at a second or two. People, cars and birds passing through are still left out, and everything that stands still keeps its full detail.
+- **No more bands and blotches in skies and calm water.** Light that changes during a burst, an overcast sky drifting and the sky reflected in still water used to be rejected patch by patch, which left a patchwork of slightly different levels: invisible at first, then blotches and bands once the picture was edited. Smooth differences like these are now averaged, which is also cleaner.
+- **Moving water without the option** is kept as the reference frame saw it, as a whole, instead of a mix of moments that looked painted.
+- More against banding: sharpness weighting blends between regions instead of stepping in 256-pixel squares, rejected areas and the verify pass's repairs fade out instead of ending in hard squares, and previews and JPEGs are dithered so smooth gradients don't show 8-bit steps.
+- **Mac app memory.** A new merge frees the previous merge's full-size pixels when it starts rather than when it ends, and finished merges no longer keep every frame's motion field. Memory grew by about 1.7 GB with each merge in a session (9.5 GB at the peak on a 16 GB Mac), which slowed later merges.
 
 Lenticular is handheld multi-frame super-resolution for RAW bursts: a Mac app for Apple silicon, and a Docker image with a web UI for Linux servers.
 

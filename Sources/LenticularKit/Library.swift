@@ -188,7 +188,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func remove(ids: Set<UUID>) {
-        for b in bursts where ids.contains(b.id) { b.job?.cancel() }
+        for b in bursts where ids.contains(b.id) { b.job?.cancel(); b.job?.result?.releaseFullImage() }
         queue.removeAll { ids.contains($0) }
         let first = bursts.firstIndex { ids.contains($0.id) } ?? 0
         bursts.removeAll { ids.contains($0.id) }
@@ -198,6 +198,7 @@ public final class AppModel: ObservableObject {
 
     public func clearFinished() {
         let done = Set(bursts.filter { $0.job?.phase == .done }.map(\.id))
+        for b in bursts where done.contains(b.id) { b.job?.result?.releaseFullImage() }
         bursts.removeAll { done.contains($0.id) }
         selection.subtract(done)
         if selection.isEmpty, let f = bursts.first { selection = [f.id] }
@@ -227,6 +228,7 @@ public final class AppModel: ObservableObject {
         for p in parts { merged.thumbnails.merge(p.thumbnails) { a, _ in a } }
         merged.referenceID = parts.compactMap(\.referenceID).first
         let at = bursts.firstIndex { ids.contains($0.id) } ?? bursts.count
+        for p in parts { p.job?.result?.releaseFullImage() }
         bursts.removeAll { ids.contains($0.id) }
         bursts.insert(merged, at: min(at, bursts.count))
         selection = [merged.id]
@@ -242,6 +244,7 @@ public final class AppModel: ObservableObject {
         for f in tail { rest.thumbnails[f.id] = burst.thumbnails[f.id] }
         if let r = burst.referenceID, tail.contains(where: { $0.id == r }) { rest.referenceID = r; burst.referenceID = nil }
         burst.frames.removeSubrange(k...)
+        burst.job?.result?.releaseFullImage()
         burst.job = nil
         let at = (bursts.firstIndex { $0.id == burst.id } ?? bursts.count - 1) + 1
         bursts.insert(rest, at: min(at, bursts.count))
@@ -283,9 +286,13 @@ public final class AppModel: ObservableObject {
         }
         settings.dropBlurryFrames = prefs.dropBlurry
         settings.removeMovingObjects = prefs.removeMoving
+        settings.smoothMotion = prefs.smoothMotion
         settings.verify = prefs.verify
         settings.sharpen = prefs.sharpen.strength
         if let r = burst.referenceID { settings.referenceIndex = frames.firstIndex { $0.id == r } }
+        // A merge needs the memory: earlier merges (this burst's included) keep their previews but
+        // give back their full-size pixels now, not when this one is done.
+        for b in bursts { b.job?.result?.releaseFullImage() }
         let job = StackJob(frames: frames)
         burst.job = job
         job.onFinish = { [weak self, weak burst] j in

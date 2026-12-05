@@ -33,6 +33,7 @@ struct GeneralSettings: View {
                     HStack { ProgressView().controlSize(.small); Text("Checking the GPU…").font(.callout).foregroundStyle(.secondary) }
                 }
                 Toggle("Leave out blurry frames", isOn: $prefs.dropBlurry)
+                Toggle("Smooth moving water (long exposure)", isOn: $prefs.smoothMotion)
                 Toggle("Verify and repair", isOn: $prefs.verify)
             }
             Section("When a merge finishes") {

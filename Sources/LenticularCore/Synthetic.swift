@@ -19,6 +19,10 @@ public enum Synthetic {
         public var exposureDrift = 0.0     // ±EV spread
         public var blurredFrames: [Int] = []
         public var foreignFrame: Int? = nil
+        /// A patch of rough water (lower right of the lake) whose ripples are new in every frame.
+        public var water = false
+        /// Smooth brightness changes across the sky from frame to frame (drifting overcast), ±this.
+        public var cloudDrift = 0.0
         public var seed: UInt64 = 1
         public init() {}
     }
@@ -168,7 +172,7 @@ public enum Synthetic {
                             for (sx, sy) in subs {
                                 var X = inv.apply(Vec2(Double(ix) + sx, Double(iy) + sy))
                                 if foreign { X = Vec2(Double(W) - X.x, X.y * 0.9 + 20) }
-                                let rgb = radiance(spec, X.x, X.y, parallaxShift: ps, objectCenter: objectCenter)
+                                let rgb = radiance(spec, X.x, X.y, parallaxShift: ps, objectCenter: objectCenter, frame: k)
                                 acc += c == 0 ? rgb.0 : (c == 1 ? rgb.1 : rgb.2)
                             }
                             var val = acc / Double(subs.count) * gain * 0.85
@@ -186,12 +190,34 @@ public enum Synthetic {
 
     static func objectCenter(frame k: Int) -> Vec2 { Vec2(0.30 + 0.025 * Double(k), 0.30) }
 
-    /// Radiance at scene coordinates (raw pixels of the reference), with the optional foreground
-    /// rock (shifted by `ps` for parallax) and moving object.
-    static func radiance(_ spec: Spec, _ X: Double, _ Y: Double, parallaxShift ps: Vec2, objectCenter: Vec2) -> (Double, Double, Double) {
+    /// The rough-water patch (normalised scene coordinates).
+    public static func inWater(_ u: Double, _ v: Double) -> Bool { u > 0.75 && u < 0.97 && v > 0.45 && v < 0.64 }
+
+    /// Rough water as frame `k` caught it: swells, foam and ripples in new places every time.
+    static func water(_ u: Double, _ v: Double, frame k: Int) -> (Double, Double, Double) {
+        var rng = SplitMix64(seed: UInt64(k) &* 104_729 &+ 17)
+        let p = (0..<6).map { _ in rng.nextDouble() * 2 * .pi }
+        let ripple = sin(u * 520 + p[0] + 3 * sin(v * 210 + p[1])) * sin(v * 330 + p[2])
+        let swell = sin(u * 80 + p[3] + 2 * sin(v * 60 + p[4])) * sin(v * 95 + p[5])
+        var t = 0.5 + 0.3 * ripple + 0.25 * swell
+        t = min(1, max(0, t))
+        t = t * t
+        let foam = t > 0.62 ? 0.3 * (t - 0.62) / 0.38 : 0
+        return (0.08 + 0.22 * t + foam, 0.13 + 0.25 * t + foam, 0.17 + 0.23 * t + foam)
+    }
+
+    /// Radiance at scene coordinates (raw pixels of the reference) in frame `k`, with the optional
+    /// foreground rock (shifted by `ps` for parallax), moving object, rough water and drifting sky.
+    static func radiance(_ spec: Spec, _ X: Double, _ Y: Double, parallaxShift ps: Vec2, objectCenter: Vec2,
+                         frame k: Int = 0) -> (Double, Double, Double) {
         let W = Double(spec.width)
         let u = X / W, v = Y / W
         var rgb = scene(u, v)
+        if spec.cloudDrift > 0 && v < 0.33 {
+            let f = 1 + spec.cloudDrift * sin(u * 9 + v * 5 + 0.7 * Double(k)) * cos(v * 7 - 0.4 * Double(k))
+            rgb = (rgb.0 * f, rgb.1 * f, rgb.2 * f)
+        }
+        if spec.water && inWater(u, v) { rgb = water(u, v, frame: k) }
         if spec.parallax > 0 {
             let uf = (X - ps.x) / W, vf = (Y - ps.y) / W
             if foreground(uf, vf) {
@@ -220,7 +246,7 @@ public enum Synthetic {
                         for sy in 0..<3 {
                             for sx in 0..<3 {
                                 let S = toScene.apply(Vec2(X + (Double(sx) - 1) / 3, Y + (Double(sy) - 1) / 3))
-                                let c = radiance(spec, S.x, S.y, parallaxShift: .zero, objectCenter: oc)
+                                let c = radiance(spec, S.x, S.y, parallaxShift: .zero, objectCenter: oc, frame: frame)
                                 r += c.0; g += c.1; b += c.2
                             }
                         }

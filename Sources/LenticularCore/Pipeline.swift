@@ -91,6 +91,10 @@ public struct StackSettings: Codable, Sendable, Equatable {
     public var correctChromaticAberration = true
     /// A measurement to use instead of measuring (testing: a crop's centre isn't the lens's).
     public var chromaticAberration: LateralCA? = nil
+    /// What moves by itself through the whole burst (flowing water, waves, foliage in the wind) is
+    /// blended like a long exposure instead of frozen as in the reference frame. People and cars
+    /// passing through are still left out.
+    public var smoothMotion = false
     public init() {}
 }
 
@@ -162,6 +166,9 @@ public struct StackResult: Sendable {
     public var flows: [Int: FlowField] = [:]
     /// Capture sharpening applied to `image` (the same goes on any before/after comparison).
     public var sharpening: CaptureSharpen.Parameters? = nil
+    /// Share of the frame that moves by itself through the burst (water, foliage), frozen as the
+    /// reference saw it or, with `smoothMotion`, blended like a long exposure.
+    public var motionCoverage: Double = 0
 }
 
 public struct StackInput: Sendable {
@@ -441,6 +448,7 @@ public final class StackPipeline {
         var tileEnergy = [Int: [Float]]()
         var warpedLuma = [Int: [Float16]]()
         var localGains = [Int: GainField]()
+        var motionSamples = [Int: [Float16]]()
         // Dense refinement after the tile flow, unless the burst is being cleaned of passers-by
         // (that mode uses the global alignment alone).
         var dense: DenseAlign.Options? = nil
@@ -479,9 +487,11 @@ public final class StackPipeline {
                         reports[k].flowRMS = f.rms * 2
                     }
                 }
+                // the frame lined up with the reference: for evening out brightness, and for finding
+                // what moves by itself (water, foliage)
+                let warped = k == ref ? proxy : LocalAlign.warpWithFlow(proxy, H: H[k]!, flow: flows[k]!, width: pw, height: ph)
                 // brightness that moved with the camera (vignetting) or changed with the light
                 if k != ref && settings.evenBrightness {
-                    let warped = LocalAlign.warpWithFlow(proxy, H: H[k]!, flow: flows[k]!, width: pw, height: ph)
                     if let g = GainField.estimate(reference: proxies[ref]!, warped: warped) {
                         localGains[k] = g
                         let r = g.range
@@ -490,6 +500,7 @@ public final class StackPipeline {
                                                          "min": .double(Double(r.min)), "max": .double(Double(r.max))])
                     }
                 }
+                motionSamples[k] = MotionAnalysis.sample(warped, localGain: localGains[k])
                 // sharpness per tile, measured in the reference's geometry
                 // Detail per region, measured on the frame's own pixels (warping would blur it and
                 // bias every frame against the reference), then looked up where each reference tile lands.
@@ -506,6 +517,47 @@ public final class StackPipeline {
                     }
                 }
                 report(.flow, 0.32 + 0.22 * Double(n + 1) / Double(active.count), inputs[k].info.fileName)
+            }
+        }
+
+        // what noise alone gives the tile sharpness measure (gradients of the σ=1 blur: 0.2 σ²)
+        let proxyNoise = proxies[ref]!.noiseSigma()
+        let tileNoiseEnergy = 0.2 * proxyNoise * proxyNoise
+
+        // ---------------------------------------------------------------- what moves by itself
+        let motion = stage("motion") { () -> MotionMap in
+            MotionAnalysis.map(motionSamples, reference: ref, width: pw / MotionAnalysis.cell, height: ph / MotionAnalysis.cell,
+                               noiseSigma: noiseSigma)
+        }
+        motionSamples.removeAll()
+        let moving = motion.coverage
+        Diagnostics.event("motion", ["coverage": .double(moving), "smooth": .bool(settings.smoothMotion)])
+
+        // the motion map on the proxy grid, where trust and the flow live
+        var motionProxy: [Float]? = nil
+        if !motion.isEmpty {
+            var mp = [Float](repeating: 0, count: pw * ph)
+            mp.withUnsafeMutableBufferPointer { mb in
+                let m = mb.baseAddress!
+                Parallel.bands(ph) { rows in
+                    for y in rows { for x in 0..<pw { m[y * pw + x] = motion.value(Double(x) + 0.5, Double(y) + 0.5) } }
+                }
+            }
+            motionProxy = mp
+        }
+        // Long exposure: what moves by itself is merged as it was, frame after frame. The flow there
+        // only chases ripples (and would line them up into a frozen copy of the reference's).
+        if settings.smoothMotion && motionProxy != nil {
+            for k in active where k != ref {
+                guard var f = flows[k] else { continue }
+                for cy in 0..<f.gridHeight {
+                    for cx in 0..<f.gridWidth {
+                        let m = motion.value((Double(cx) + 0.5) * Double(f.tileSize), (Double(cy) + 0.5) * Double(f.tileSize))
+                        let i = cy * f.gridWidth + cx
+                        f.dx[i] *= 1 - m; f.dy[i] *= 1 - m
+                    }
+                }
+                flows[k] = f
             }
         }
 
@@ -529,31 +581,46 @@ public final class StackPipeline {
                                          localGain: localGains[k],
                                          noiseSigma: noiseSigma)
                 }
+                Diagnostics.dump("robust-\(k)", width: pw, height: ph, map.map { Float($0) / 255 })
+                if let f = flows[k] {
+                    Diagnostics.dump("flowdx-\(k)", width: f.gridWidth, height: f.gridHeight, f.dx)
+                    Diagnostics.dump("flowdy-\(k)", width: f.gridWidth, height: f.gridHeight, f.dy)
+                }
                 // fold in local sharpness: each region favours the frames that were sharp there
-                let energies = tileEnergy[k]!
-                for ty in 0..<sth {
-                    for tx in 0..<stw {
-                        let ti = ty * stw + tx
-                        if energies[ti] < 0 { continue }        // frame doesn't cover this tile
-                        // Compared with the burst's typical (median) detail here, not the maximum: a
-                        // passer-by adds edges to the frames it appears in and must not make the
-                        // others look soft. Full weight from 80% of typical, fading to 0.15 at 45%.
-                        var col = [Float]()
-                        for j in active where tileEnergy[j]![ti] >= 0 { col.append(tileEnergy[j]![ti]) }
-                        let typical = max(1e-12, LinAlg.median(col))
-                        let w = max(0.15, min(1, (energies[ti] / typical - 0.45) / 0.35))
-                        if w >= 0.999 { continue }
-                        for y in (ty * sharpTile)..<min(ph, (ty + 1) * sharpTile) {
-                            for x in (tx * sharpTile)..<min(pw, (tx + 1) * sharpTile) {
-                                map[y * pw + x] = UInt8(Float(map[y * pw + x]) * w)
+                let weights = Self.sharpnessWeights(frame: k, active: active, energies: tileEnergy, tilesX: stw, tilesY: sth,
+                                                    noiseEnergy: tileNoiseEnergy)
+                if weights.contains(where: { $0 < 0.999 }) {
+                    Self.applyTileWeights(&map, weights: weights, tile: sharpTile, tilesX: stw, tilesY: sth, width: pw, height: ph,
+                                          motion: motionProxy)
+                }
+                // how much of the still scene this frame could give (what moves by itself is decided below)
+                var sum = 0.0, wsum = 0.0
+                for i in stride(from: 0, to: map.count, by: 3) {
+                    let w = 1 - Double(motionProxy?[i] ?? 0)
+                    sum += w * Double(map[i]); wsum += w
+                }
+                reports[k].trust = wsum > 0 ? sum / wsum / 255 : 1
+                // what moves by itself: frozen as the reference saw it, or blended like a long exposure
+                if let mp = motionProxy {
+                    map.withUnsafeMutableBufferPointer { mb in
+                        let m = mb.baseAddress!
+                        let smooth = settings.smoothMotion, isRef = k == ref
+                        Parallel.bands(ph) { rows in
+                            for y in rows {
+                                for x in 0..<pw {
+                                    let i = y * pw + x
+                                    let v = mp[i]
+                                    if v <= 0.002 { continue }
+                                    let r = Float(m[i])
+                                    if smooth { m[i] = UInt8(min(255, (r + (255 - r) * v).rounded())) }
+                                    else if !isRef { m[i] = UInt8(max(0, (r * (1 - v)).rounded())) }
+                                }
                             }
                         }
                     }
                 }
                 trust[k] = map
-                var sum = 0
-                for v in map { sum += Int(v) }
-                reports[k].trust = Double(sum) / Double(map.count) / 255
+                Diagnostics.dump("trust-\(k)", width: pw, height: ph, map.map { Float($0) / 255 })
                 report(.trust, 0.54 + 0.10 * Double(n + 1) / Double(active.count), inputs[k].info.fileName)
             }
         }
@@ -611,6 +678,12 @@ public final class StackPipeline {
         // Erasing mode: the reference only fills real holes, or it would bring its passer-by back
         if settings.removeMovingObjects { ms.frameThreshold = 1 }
         var notes = [String]()
+        if moving >= 0.01 {
+            let share = max(1, Int((moving * 100).rounded()))
+            notes.append(settings.smoothMotion
+                ? "Blended water and other continuous motion like a long exposure (\(share)% of the frame)."
+                : "Water or other motion that never stops (\(share)% of the frame) is kept as the reference frame saw it; Smooth moving water blends it like a long exposure instead.")
+        }
         if settings.correctChromaticAberration {
             let measured = settings.chromaticAberration ?? stage("chromatic") { LateralCA.estimate(inputs[ref].mosaic) }
             if let ca = measured {
@@ -638,13 +711,21 @@ public final class StackPipeline {
             let repaired = try stage("verify") { () -> [PixelRect] in
                 try verifyAndRepair(&image, frames: &mergeFrames, active: active, inputs: inputs, reports: &reports, outRect: outRect,
                                     scale: scale, wb: wb, noiseSigma: noiseSigma, precision: precision, settings: ms, defects: defects,
-                                    cancel: cancel)
+                                    motion: motionProxy, cancel: cancel)
             }
             if !repaired.isEmpty {
                 Diagnostics.event("verify.repaired", ["tiles": .int(repaired.count)])
             }
         }
 
+        if settings.smoothMotion && !motion.isEmpty {
+            report(.verifying, 0.96, "")
+            stage("longexposure") {
+                LongExposure.smooth(&image, motion: motion, scale: scale, outRect: outRect, sigma: LongExposure.sigma(scale: scale),
+                                    cancelled: { cancel.isCancelled })
+            }
+            try check()
+        }
         if settings.suppressFalseColor {
             report(.verifying, 0.97, "")
             stage("falsecolor") { FalseColor.suppress(&image, scale: scale, wb: wb) }
@@ -653,7 +734,9 @@ public final class StackPipeline {
         if settings.sharpen > 0 {
             let p = CaptureSharpen.Parameters.forMerge(scale: scale, strength: settings.sharpen)
             report(.verifying, 0.98, "")
-            let support = Self.support(mergeFrames, proxyWidth: pw, proxyHeight: ph, scale: scale, outRect: outRect)
+            var support = Self.support(mergeFrames, proxyWidth: pw, proxyHeight: ph, scale: scale, outRect: outRect)
+            // what was blended like a long exposure stays smooth
+            if settings.smoothMotion && !motion.isEmpty { support.smoothed = motion }
             stage("sharpen") { CaptureSharpen.apply(&image, parameters: p, wb: wb, support: support, cancelled: { cancel.isCancelled }) }
             try check()
             sharpening = p
@@ -677,7 +760,7 @@ public final class StackPipeline {
                            color: info.color, coverage: coverage, minimumFrames: minFrames, trustMap: trustMap,
                            alignmentRMSE: solved.rmse * 2, timings: timings, warnings: warnings, quality: quality,
                            engine: engine.name, referenceInfo: info, mergedFrameCount: active.count,
-                           transforms: H, flows: flows, sharpening: sharpening)
+                           transforms: H, flows: flows, sharpening: sharpening, motionCoverage: moving)
     }
 
     // MARK: verify and repair
@@ -686,7 +769,8 @@ public final class StackPipeline {
     /// the others do (a misalignment the earlier stages missed) lose that frame and are merged again.
     func verifyAndRepair(_ image: inout RGBImage, frames: inout [MergeFrame], active: [Int], inputs: [StackInput],
                          reports: inout [FrameReport], outRect: PixelRect, scale: Double, wb: [Float], noiseSigma: Float,
-                         precision: PrecisionMap, settings: MergeSettings, defects: DefectMap, cancel: CancelToken) throws -> [PixelRect] {
+                         precision: PrecisionMap, settings: MergeSettings, defects: DefectMap, motion: [Float]? = nil,
+                         cancel: CancelToken) throws -> [PixelRect] {
         let pw = frames[0].mosaic.proxyWidth, ph = frames[0].mosaic.proxyHeight
         let f = 2 * scale
         let tile = 32
@@ -727,7 +811,8 @@ public final class StackPipeline {
                                 var x = x0 + tx * tile + 1
                                 while x < x0 + (tx + 1) * tile {
                                     let i = y * pw + x
-                                    if fr.robustness[i] > 128 {
+                                    // (what moves by itself differs from frame to frame by nature)
+                                    if fr.robustness[i] > 128 && (motion?[i] ?? 0) < 0.3 {
                                         let lm = mergedLuma(x, y)
                                         let d = fr.flow.displacement(Double(x) + 0.5, Double(y) + 0.5)
                                         let q = fr.H.apply(Vec2(Double(x) + 0.5 + d.x, Double(y) + 0.5 + d.y))
@@ -773,10 +858,20 @@ public final class StackPipeline {
         }
         guard !bad.isEmpty else { return [] }
         var tilesToRedo = Set<Int>()
+        // The frame leaves the tile, fading back in over `feather` proxy pixels around it: cut out
+        // square, the repair would show as a square wherever the frames differ a little in level.
+        let feather = 8
         for (fi, t) in bad {
             let tx = t % tw, ty = t / tw
-            for y in (y0 + ty * tile)..<min(ph, y0 + (ty + 1) * tile) {
-                for x in (x0 + tx * tile)..<min(pw, x0 + (tx + 1) * tile) { frames[fi].robustness[y * pw + x] = 0 }
+            let ax = x0 + tx * tile, ay = y0 + ty * tile, bx = ax + tile, by = ay + tile
+            for y in max(0, ay - feather)..<min(ph, by + feather) {
+                for x in max(0, ax - feather)..<min(pw, bx + feather) {
+                    let d = max(max(ax - x, x - (bx - 1)), max(ay - y, y - (by - 1)), 0)
+                    var keep = min(1, Float(d) / Float(feather))
+                    keep = keep * keep * (3 - 2 * keep)
+                    let i = y * pw + x
+                    frames[fi].robustness[i] = UInt8((Float(frames[fi].robustness[i]) * keep).rounded())
+                }
             }
             tilesToRedo.insert(t)
             if let idx = active.indices.first(where: { $0 == fi }) { reports[active[idx]].repairedTiles += 1 }
@@ -784,9 +879,10 @@ public final class StackPipeline {
         var rects = [PixelRect]()
         for t in tilesToRedo.sorted() {
             let tx = t % tw, ty = t / tw
-            // the tile in output pixels, grown by a margin so the kernel's reach is covered
-            let rx0 = max(outRect.x, Int(Double(x0 + tx * tile - 2) * f)), ry0 = max(outRect.y, Int(Double(y0 + ty * tile - 2) * f))
-            let rx1 = min(outRect.maxX, Int(Double(x0 + (tx + 1) * tile + 2) * f)), ry1 = min(outRect.maxY, Int(Double(y0 + (ty + 1) * tile + 2) * f))
+            // the tile and its fade in output pixels, grown by a margin so the kernel's reach is covered
+            let m = feather + 2
+            let rx0 = max(outRect.x, Int(Double(x0 + tx * tile - m) * f)), ry0 = max(outRect.y, Int(Double(y0 + ty * tile - m) * f))
+            let rx1 = min(outRect.maxX, Int(Double(x0 + (tx + 1) * tile + m) * f)), ry1 = min(outRect.maxY, Int(Double(y0 + (ty + 1) * tile + m) * f))
             guard rx1 > rx0, ry1 > ry0 else { continue }
             rects.append(PixelRect(x: rx0, y: ry0, width: rx1 - rx0, height: ry1 - ry0))
         }
@@ -812,6 +908,62 @@ public final class StackPipeline {
         let shift = (g.apply(c) - c).length
         let (angle, scale) = g.rotationAndScale(at: c)
         return shift < 0.33 * max(width, height) && abs(angle) < 12 * .pi / 180 && scale > 0.83 && scale < 1.2
+    }
+
+    /// How much each tile of the reference should favour this frame for its sharpness there: full
+    /// weight from 80% of the burst's typical (median) detail, fading to 0.15 at 45%. Compared with
+    /// the typical rather than the best, so a passer-by adding edges to some frames cannot make the
+    /// others look soft; measured on detail above the noise floor, and only where there is real
+    /// detail (in flat sky or calm water the measure is noise and the weighting would only mix
+    /// frames patch by patch).
+    static func sharpnessWeights(frame k: Int, active: [Int], energies: [Int: [Float]], tilesX: Int, tilesY: Int,
+                                 noiseEnergy: Float) -> [Float] {
+        var w = [Float](repeating: 1, count: tilesX * tilesY)
+        guard let mine = energies[k] else { return w }
+        let floor = max(noiseEnergy, 1e-12)
+        var col = [Float]()
+        for ti in 0..<(tilesX * tilesY) {
+            if mine[ti] < 0 { continue }                // the frame doesn't cover this tile
+            col.removeAll(keepingCapacity: true)
+            for j in active { if let e = energies[j]?[ti], e >= 0 { col.append(e) } }
+            guard col.count >= 3 else { continue }
+            let typical = LinAlg.median(col) - floor
+            var detail = min(1, max(0, (typical / floor - 1) / 3))
+            detail = detail * detail * (3 - 2 * detail)
+            if detail <= 0 { continue }
+            let ratio = max(0, mine[ti] - floor) / max(typical, 1e-12)
+            let raw = max(0.15, min(1, (ratio - 0.45) / 0.35))
+            w[ti] = 1 - detail * (1 - raw)
+        }
+        return w
+    }
+
+    /// Multiplies `map` by the tile weights, interpolated between tile centres (stepped per tile they
+    /// leave a grid of squares in smooth areas), and not where the scene moves by itself.
+    static func applyTileWeights(_ map: inout [UInt8], weights: [Float], tile: Int, tilesX: Int, tilesY: Int,
+                                 width pw: Int, height ph: Int, motion: [Float]?) {
+        map.withUnsafeMutableBufferPointer { mb in
+            let m = mb.baseAddress!
+            Parallel.bands(ph) { rows in
+                for y in rows {
+                    let gy = min(max((Float(y) + 0.5) / Float(tile) - 0.5, 0), Float(tilesY - 1))
+                    let y0 = Int(gy), y1 = min(y0 + 1, tilesY - 1)
+                    let ay = gy - Float(y0)
+                    for x in 0..<pw {
+                        let gx = min(max((Float(x) + 0.5) / Float(tile) - 0.5, 0), Float(tilesX - 1))
+                        let x0 = Int(gx), x1 = min(x0 + 1, tilesX - 1)
+                        let ax = gx - Float(x0)
+                        let a = weights[y0 * tilesX + x0], b = weights[y0 * tilesX + x1]
+                        let c = weights[y1 * tilesX + x0], d = weights[y1 * tilesX + x1]
+                        var w = (a + (b - a) * ax) * (1 - ay) + (c + (d - c) * ax) * ay
+                        if w >= 0.999 { continue }
+                        let i = y * pw + x
+                        if let mo = motion { w += (1 - w) * mo[i] }
+                        m[i] = UInt8(max(0, min(255, (Float(m[i]) * w).rounded())))
+                    }
+                }
+            }
+        }
     }
 
     /// Detail energy of `frame` (proxy) over the footprint of every reference tile: each tile's
@@ -956,38 +1108,8 @@ public final class StackPipeline {
                 }
             }
         }
-        // 5×5 min filter
-        var tmp = raw
-        raw.withUnsafeBufferPointer { rb in
-            tmp.withUnsafeMutableBufferPointer { tb in
-                let r = rb.baseAddress!, t = tb.baseAddress!
-                Parallel.bands(height) { rows in
-                    for y in rows {
-                        for x in 0..<width {
-                            var m: Float = 1
-                            for xx in max(0, x - 2)...min(width - 1, x + 2) { m = min(m, r[y * width + xx]) }
-                            t[y * width + x] = m
-                        }
-                    }
-                }
-            }
-        }
-        var out = [UInt8](repeating: 0, count: width * height)
-        tmp.withUnsafeBufferPointer { tb in
-            out.withUnsafeMutableBufferPointer { ob in
-                let t = tb.baseAddress!, o = ob.baseAddress!
-                Parallel.bands(height) { rows in
-                    for y in rows {
-                        for x in 0..<width {
-                            var m: Float = 1
-                            for yy in max(0, y - 2)...min(height - 1, y + 2) { m = min(m, t[yy * width + x]) }
-                            o[y * width + x] = UInt8(max(0, min(255, (m * 255).rounded())))
-                        }
-                    }
-                }
-            }
-        }
-        return out
+        // 5×5 min filter whose outer ring fades instead of ending square
+        return Robustness.quantize(Robustness.spread(raw, width: width, height: height, minRadius: 1, feather: 1))
     }
 
     /// How much of the burst reached each part of the output: the accumulated trust of all frames
@@ -1015,7 +1137,7 @@ public final class StackPipeline {
             }
         }
         return CaptureSharpen.Support(trust: t, outputPerCell: 2 * scale * Double(step),
-                                      originX: Double(outRect.x), originY: Double(outRect.y))
+                                      originX: Double(outRect.x), originY: Double(outRect.y), outputPerProxy: 2 * scale)
     }
 
     static func quality(reports: [FrameReport], active: [Int], advice: ScaleAdvice, scale: Double, rmse: Double,

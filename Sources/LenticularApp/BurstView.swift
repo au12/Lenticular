@@ -199,6 +199,12 @@ struct OptionsCard: View {
                         Text("People, cars and birds that pass through are taken out instead of kept from the reference.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                Toggle(isOn: $prefs.smoothMotion) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Smooth moving water")
+                        Text("Water, waves and leaves that move through the whole burst blend like a long exposure. People and cars passing through are still left out.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Toggle(isOn: $prefs.dropBlurry) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Leave out blurry frames")

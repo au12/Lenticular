@@ -52,6 +52,12 @@ public protocol DiagnosticsSink: AnyObject {
 
 public enum Diagnostics {
     nonisolated(unsafe) public static var sink: DiagnosticsSink?
+    /// Testing aid: receives intermediate maps (name, width, height, values) when set (the CLI's --dump).
+    nonisolated(unsafe) public static var planeDump: ((String, Int, Int, [Float]) -> Void)?
+
+    public static func dump(_ name: String, width: Int, height: Int, _ values: @autoclosure () -> [Float]) {
+        planeDump?(name, width, height, values())
+    }
 
     @inlinable public static var isOn: Bool { sink != nil }
 

@@ -22,7 +22,8 @@
 |---|---|
 | **Up to 2× linear resolution** | A 30 MP EOS R becomes a ~100 MP image, a 50 MP 5DS R up to ~200 MP, with real recovered detail rather than interpolation. The scale advisor measures how much your hand actually moved and tells you what the burst supports. |
 | **Magically lines everything up** | Keypoint matching, a joint bundle adjustment over every frame, a dense sub-pixel refinement of each frame's homography, local motion correction for parallax and lens distortion, then a per-pixel pass that gets every textured patch to within a few hundredths of a pixel. It copes with shakes of hundreds of pixels and a few degrees of rotation, and it evens out the vignetting that moves with the camera. |
-| **Never ghosts** | Every pixel of every frame is checked against the reference (or the burst's consensus) before it counts. Passers-by, cars, leaves and water are kept from one frame or erased entirely. |
+| **Never ghosts** | Every pixel of every frame is checked against the reference (or the burst's consensus) before it counts. Passers-by, cars and birds are kept from one frame or erased entirely. Smooth changes, like light shifting during the burst or an overcast sky drifting, are averaged rather than rejected patch by patch, so skies and calm water stay free of blotches and bands. |
+| **Long exposure, or frozen** | Water, waves, spray and leaves that keep moving through the whole burst are found and handled as one: frozen as the reference frame saw them, or, with **Smooth moving water**, blended into the silky look of a slow shutter. People and cars passing through stay out either way, and whatever stands still keeps its full detail. |
 | **Leaves out what hurts** | Blurry frames, frames from a different moment and frames that won't line up are dropped automatically, each with a plain-language reason. Partly soft frames count less exactly where they are soft. |
 | **Crops itself** | The result is trimmed to the area enough frames covered, so there are no ragged edges or half-merged borders. Keep the camera's aspect ratio or lock any other. |
 | **Verifies its own work** | After merging, the result is projected back into every frame; tiles where a frame disagrees are re-merged without it. |
@@ -133,7 +134,7 @@ services:
 
 ### Using the web UI
 
-- **Library** shows your folders. Opening one reads each RAW file's embedded preview once (cached in `/config`) and groups the frames into bursts, as the Mac app does. **Merge** on a burst starts it with your default settings; **Open** lets you leave frames out, pick the reference, split or join bursts, and choose resolution, sharpening, crop and formats first.
+- **Library** shows your folders. Opening one reads each RAW file's embedded preview once (cached in `/config`) and groups the frames into bursts, as the Mac app does. **Merge** on a burst starts it with your default settings; **Open** lets you leave frames out, pick the reference, split or join bursts, and choose resolution, sharpening, crop, *Smooth moving water* and formats first.
 - **Merges** lists what's running and queued (one at a time; each merge runs in its own process, so memory goes back to the system afterwards) and everything finished. A finished merge opens in the viewer: drag the divider to compare with the reference frame (demosaiced at the same scale, with the same sharpening), Fit / 100% / 200%, pinch or scroll to zoom, and the trust overlay shows where frames were left out. Download the files, or export another format later.
 - **Settings** holds the defaults, where files go, the GPU and how many merges keep their zoomable previews.
 - **From Hyperfocal:** set `HYPERFOCAL_LENTICULAR_URL` in [Hyperfocal](https://github.com/au12/Hyperfocal) to Lenticular's address and its photo menu gets *Send to Lenticular* for a burst. Map the same photo share into both containers; Lenticular matches the paths even when the two mount it at different depths.
@@ -168,6 +169,7 @@ There's no login: keep it on your LAN or behind your reverse proxy's authenticat
 - **Stop down a little, not a lot.** Around f/4–f/8 on full frame. Past the diffraction limit there's no detail to recover; the advisor warns you.
 - **Electronic shutter is fine** if the scene is static and your camera's readout is fast; mechanical or EFCS avoids rolling-shutter skew.
 - **Static scenes work best**, but moving bits are handled: they come from one frame, or turn on *Erase moving things*.
+- **Moving water** comes out frozen as the reference frame saw it, or turn on *Smooth moving water* for a long-exposure look. The longer the burst lasts, the smoother the water: 20 frames spread over a few seconds give a silky waterfall.
 
 ## How it works
 
@@ -175,7 +177,8 @@ There's no login: keep it on your LAN or behind your reverse proxy's authenticat
 RAW burst ─► FlashRaw decode ─► sharpness scoring ─► keypoints + matching ─► joint homography solve
           ─► reference choice (largest crop × sharpness) ─► dense refinement + local flow (parallax)
           ─► per-pixel inverse search (alias-guarded) ─► brightness evening (moving vignetting)
-          ─► per-pixel robustness (vs reference or consensus) ─► scale advice + auto-crop
+          ─► what moves by itself (water, foliage) ─► per-pixel robustness (vs reference or consensus)
+          ─► frozen or long-exposure blend where the scene flows ─► scale advice + auto-crop
           ─► lateral chromatic aberration measured ─► anisotropic kernel-regression merge on the GPU
           ─► verify & repair ─► false-colour suppression (brightness-guided) ─► capture sharpening ─► DNG / TIFF / EXR
 ```
@@ -193,6 +196,7 @@ The engine (`LenticularCore`) is plain Swift with no Apple frameworks, tested on
 ```bash
 lenticular stack ~/Pictures/burst-0412 -f dng,tiff16 -s auto
 lenticular stack IMG_*.CR3 --aspect 3:2 --remove-moving -o ~/Desktop/out
+lenticular stack ~/Pictures/waterfall --smooth-motion   # flowing water like a long exposure
 lenticular info ~/Pictures/burst-0412          # metadata, burst grouping and why each burst ends
 lenticular synthetic --frames 12 --moving      # self-test with ground truth (prints PSNR)
 lenticular simulate IMG_0412.CR3 --frames 12   # one of your RAWs becomes the scene of a simulated

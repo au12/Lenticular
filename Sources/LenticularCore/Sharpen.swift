@@ -66,14 +66,24 @@ public enum CaptureSharpen {
         /// Output pixels per grid cell, and the output image's origin in full-output pixels.
         public var outputPerCell: Double
         public var originX: Double, originY: Double
-        public init(trust: Plane, outputPerCell: Double, originX: Double, originY: Double) {
+        /// Where the scene moves by itself and was blended like a long exposure: left smooth.
+        public var smoothed: MotionMap? = nil
+        /// Output pixels per reference-proxy pixel (for `smoothed`).
+        public var outputPerProxy: Double
+        public init(trust: Plane, outputPerCell: Double, originX: Double, originY: Double, outputPerProxy: Double? = nil) {
             self.trust = trust
             self.outputPerCell = outputPerCell
             self.originX = originX
             self.originY = originY
+            self.outputPerProxy = outputPerProxy ?? outputPerCell / 2
         }
         @inlinable func value(_ x: Int, _ y: Int) -> Float {
             trust.sampleClamped((Double(x) + originX + 0.5) / outputPerCell, (Double(y) + originY + 0.5) / outputPerCell)
+        }
+        /// 1 where sharpening may act, 0 where the long exposure smoothed the scene.
+        @inlinable func still(_ x: Int, _ y: Int) -> Float {
+            guard let s = smoothed else { return 1 }
+            return 1 - s.value((Double(x) + originX + 0.5) / outputPerProxy, (Double(y) + originY + 0.5) / outputPerProxy)
         }
         /// How much sharpening a pixel with this much support takes: full from 4 frames' worth of
         /// trust, easing to 35% where the reference was nearly alone.
@@ -174,7 +184,7 @@ public enum CaptureSharpen {
                             var c = min(1, max(0, ((mx - mn) / (mx + mn + 1e-5) - 0.15) / 0.45))
                             c = c * c * (3 - 2 * c)
                             m *= 1 - p.edgeProtection * c
-                            if let sup = support { m *= Support.factor(sup.value(ax + x, ay + y)) }
+                            if let sup = support { m *= Support.factor(sup.value(ax + x, ay + y)) * sup.still(ax + x, ay + y) }
                             // the result, whatever the amount, stays within a hair of the local range
                             let span = mx - mn
                             var value = o + p.amount * m * (est[i] - o)

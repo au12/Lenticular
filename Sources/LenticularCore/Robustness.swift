@@ -95,6 +95,22 @@ public struct RobustnessParameters: Codable, Sendable {
     public var threshold: Float = 0.12
     /// Flow variation (proxy pixels) between neighbouring tiles that marks local motion.
     public var motionThreshold: Float = 0.8
+    /// Smooth differences — light that changed during the burst, an overcast sky drifting, the sky
+    /// in calm water — are averaged rather than rejected: rejecting them patch by patch leaves a
+    /// patchwork of slightly different levels that shows as blotches and bands once the picture is
+    /// edited. The part of a difference that is smooth over `smoothRadius` proxy pixels is
+    /// forgiven up to `smoothTolerance` of the level (square-root domain, so about twice that in
+    /// light), fading out by twice that; larger smooth differences (something moved) count in full.
+    public var smoothRadius: Int = 8
+    public var smoothTolerance: Float = 0.035
+    /// The strict model applies where the flow breaks up *and* the reference has texture: in flat
+    /// areas the flow has nothing to measure, and its wandering means nothing.
+    /// (Local variance over the noise floor: strict from `strictTextureLow`, fully by `strictTextureHigh`.)
+    public var strictTextureLow: Float = 2
+    public var strictTextureHigh: Float = 6
+    /// Rejected areas fade back in over this many proxy pixels beyond the min filter's spread,
+    /// instead of ending in hard squares.
+    public var feather: Int = 2
     public init() {}
 }
 
@@ -105,9 +121,9 @@ public enum Robustness {
     public static func map(reference: Guide, frame: Mosaic, H: Mat3, flow: FlowField, gain: Float, localGain: GainField? = nil,
                            noiseSigma: Float, parameters p: RobustnessParameters = RobustnessParameters()) -> [UInt8] {
         let W = reference.width, Hh = reference.height
+        let n = W * Hh
         let fg = Guide(mosaic: frame, gain: gain)
         let fw = fg.width, fh = fg.height
-        var raw = [Float](repeating: 0, count: W * Hh)
         let h = H.m
         let s2 = noiseSigma * noiseSigma
         // noise variance of each guide channel's difference (two independent 3×3 weighted means)
@@ -133,81 +149,129 @@ public enum Robustness {
             }
         }
         let ts = flow.tileSize
+        // 1. the frame's colour statistics where it sees each reference quad, minus the reference's
+        var dY = Plane(width: W, height: Hh, value: .nan), dG = dY, dO = dY
+        dY.data.withUnsafeMutableBufferPointer { yb in
+            dG.data.withUnsafeMutableBufferPointer { gb in
+                dO.data.withUnsafeMutableBufferPointer { ob in
+                    let py = yb.baseAddress!, pg = gb.baseAddress!, po = ob.baseAddress!
+                    Parallel.bands(Hh) { rows in
+                        for y in rows {
+                            for x in 0..<W {
+                                let px = Double(x) + 0.5, pyy = Double(y) + 0.5
+                                let d = flow.displacement(px, pyy)
+                                let ax = px + d.x, ay = pyy + d.y
+                                let w = h[6] * ax + h[7] * ay + h[8]
+                                let qx = (h[0] * ax + h[1] * ay + h[2]) / w - 0.5
+                                let qy = (h[3] * ax + h[4] * ay + h[5]) / w - 0.5
+                                if qx < 0 || qy < 0 || qx > Double(fw - 1) || qy > Double(fh - 1) { continue }
+                                // bilinear read of the frame's statistics at the exact matching position
+                                let x0 = min(Int(qx), fw - 2), y0 = min(Int(qy), fh - 2)
+                                let fx = Float(qx - Double(x0)), fy = Float(qy - Double(y0))
+                                let j00 = y0 * fw + x0, j10 = j00 + 1, j01 = j00 + fw, j11 = j01 + 1
+                                let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy
+                                // the guide is square-rooted, so a brightness factor enters as its root
+                                let lg = localGain.map { $0.value(px, pyy).squareRoot() } ?? 1
+                                let fY = (fg.y[j00] * w00 + fg.y[j10] * w10 + fg.y[j01] * w01 + fg.y[j11] * w11) * lg
+                                let fCg = (fg.cg[j00] * w00 + fg.cg[j10] * w10 + fg.cg[j01] * w01 + fg.cg[j11] * w11) * lg
+                                let fCo = (fg.co[j00] * w00 + fg.co[j10] * w10 + fg.co[j01] * w01 + fg.co[j11] * w11) * lg
+                                let i = y * W + x
+                                py[i] = reference.y[i] - fY; pg[i] = reference.cg[i] - fCg; po[i] = reference.co[i] - fCo
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. the smooth part of the difference
+        let r = p.smoothRadius
+        let sY = r > 0 ? MotionAnalysis.boxMean(dY, radius: r) : nil
+        let sG = r > 0 ? MotionAnalysis.boxMean(dG, radius: r) : nil
+        let sO = r > 0 ? MotionAnalysis.boxMean(dO, radius: r) : nil
+        // 3. the decision
+        var raw = [Float](repeating: 0, count: n)
         raw.withUnsafeMutableBufferPointer { rb in
-            let r = rb.baseAddress!
+            let out = rb.baseAddress!
             Parallel.bands(Hh) { rows in
                 for y in rows {
                     for x in 0..<W {
-                        let px = Double(x) + 0.5, py = Double(y) + 0.5
-                        let d = flow.displacement(px, py)
-                        let ax = px + d.x, ay = py + d.y
-                        let w = h[6] * ax + h[7] * ay + h[8]
-                        let qx = (h[0] * ax + h[1] * ay + h[2]) / w - 0.5
-                        let qy = (h[3] * ax + h[4] * ay + h[5]) / w - 0.5
                         let i = y * W + x
-                        if qx < 0 || qy < 0 || qx > Double(fw - 1) || qy > Double(fh - 1) { r[i] = 0; continue }
-                        // bilinear read of the frame's statistics at the exact matching position
-                        let x0 = min(Int(qx), fw - 2), y0 = min(Int(qy), fh - 2)
-                        let fx = Float(qx - Double(x0)), fy = Float(qy - Double(y0))
-                        let j00 = y0 * fw + x0, j10 = j00 + 1, j01 = j00 + fw, j11 = j01 + 1
-                        let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy
-                        // the guide is square-rooted, so a brightness factor enters as its root
-                        let lg = localGain.map { $0.value(px, py).squareRoot() } ?? 1
-                        let fY = (fg.y[j00] * w00 + fg.y[j10] * w10 + fg.y[j01] * w01 + fg.y[j11] * w11) * lg
-                        let fCg = (fg.cg[j00] * w00 + fg.cg[j10] * w10 + fg.cg[j01] * w01 + fg.cg[j11] * w11) * lg
-                        let fCo = (fg.co[j00] * w00 + fg.co[j10] * w10 + fg.co[j01] * w01 + fg.co[j11] * w11) * lg
-                        var dY = reference.y[i] - fY; dY *= dY
-                        var dG = reference.cg[i] - fCg; dG *= dG
-                        var dO = reference.co[i] - fCo; dO *= dO
+                        var a = dY.data[i], b = dG.data[i], c = dO.data[i]
+                        if a.isNaN { out[i] = 0; continue }
+                        if let sY, let sG, let sO {
+                            // forgive what is smooth and small next to the level
+                            let tol = max(1e-6, p.smoothTolerance * max(0, reference.y[i]))
+                            @inline(__always) func forgive(_ v: Float, _ lo: Float) -> Float {
+                                if lo.isNaN { return v }
+                                let g = min(1, max(0, 2 - abs(lo) / tol))
+                                return v - g * lo
+                            }
+                            a = forgive(a, sY.data[i]); b = forgive(b, sG.data[i]); c = forgive(c, sO.data[i])
+                        }
+                        var eY = a * a, eG = b * b, eO = c * c
                         // Wiener shrinkage: differences the size of the noise count for little
-                        dY *= dY / max(dY + nvY, 1e-30)
-                        dG *= dG / max(dG + nvCg, 1e-30)
-                        dO *= dO / max(dO + nvCo, 1e-30)
+                        eY *= eY / max(eY + nvY, 1e-30)
+                        eG *= eG / max(eG + nvCg, 1e-30)
+                        eO *= eO / max(eO + nvCo, 1e-30)
                         let sd = reference.std[i]
-                        let ratio = (dY + dG + dO) * p.multiplier / max(sd * sd + floorVar, 1e-30)
+                        let ratio = (eY + eG + eO) * p.multiplier / max(sd * sd + floorVar, 1e-30)
                         let tx = min(gw - 1, x / ts), ty = min(gh - 1, y / ts)
-                        let sc = irregular[ty * gw + tx] ? p.strict : p.lenient
-                        r[i] = max(0, min(1, sc * exp(-ratio) - p.threshold))
+                        var sc = p.lenient
+                        if irregular[ty * gw + tx] {
+                            let texture = sd * sd / max(floorVar, 1e-30)
+                            var t = min(1, max(0, (texture - p.strictTextureLow) / max(1e-3, p.strictTextureHigh - p.strictTextureLow)))
+                            t = t * t * (3 - 2 * t)
+                            sc = p.lenient + (p.strict - p.lenient) * t
+                        }
+                        out[i] = max(0, min(1, sc * exp(-ratio) - p.threshold))
                     }
                 }
             }
         }
-        // a min filter spreads every rejection a little, so partly moving pixels never leak through
-        let k = p.minFilter
-        var out = [UInt8](repeating: 0, count: W * Hh)
-        if k > 0 {
-            var tmp = raw
-            raw.withUnsafeBufferPointer { rb in
-                tmp.withUnsafeMutableBufferPointer { tb in
-                    let r = rb.baseAddress!, t = tb.baseAddress!
-                    Parallel.bands(Hh) { rows in
-                        for y in rows {
-                            for x in 0..<W {
-                                var m: Float = 1
-                                for xx in max(0, x - k)...min(W - 1, x + k) { m = min(m, r[y * W + xx]) }
-                                t[y * W + x] = m
-                            }
+        return quantize(spread(raw, width: W, height: Hh, minRadius: p.minFilter, feather: p.feather))
+    }
+
+    /// A min filter spreads every rejection a little (`minRadius`), so partly moving pixels never
+    /// leak through; it reaches `feather` further, and a box blur that wide lets the rejection fade
+    /// out over that margin instead of ending in a hard square.
+    public static func spread(_ raw: [Float], width W: Int, height Hh: Int, minRadius: Int, feather f: Int) -> [Float] {
+        guard minRadius > 0 else { return raw }
+        let k = minRadius + max(0, f)
+        var tmp = raw, out = raw
+        raw.withUnsafeBufferPointer { rb in
+            tmp.withUnsafeMutableBufferPointer { tb in
+                let r = rb.baseAddress!, t = tb.baseAddress!
+                Parallel.bands(Hh) { rows in
+                    for y in rows {
+                        for x in 0..<W {
+                            var m: Float = 1
+                            for xx in max(0, x - k)...min(W - 1, x + k) { m = min(m, r[y * W + xx]) }
+                            t[y * W + x] = m
                         }
                     }
                 }
             }
-            tmp.withUnsafeBufferPointer { tb in
-                out.withUnsafeMutableBufferPointer { ob in
-                    let t = tb.baseAddress!, o = ob.baseAddress!
-                    Parallel.bands(Hh) { rows in
-                        for y in rows {
-                            for x in 0..<W {
-                                var m: Float = 1
-                                for yy in max(0, y - k)...min(Hh - 1, y + k) { m = min(m, t[yy * W + x]) }
-                                o[y * W + x] = UInt8(max(0, min(255, (m * 255).rounded())))
-                            }
-                        }
-                    }
-                }
-            }
-            return out
         }
-        return raw.map { UInt8(max(0, min(255, ($0 * 255).rounded()))) }
+        tmp.withUnsafeBufferPointer { tb in
+            out.withUnsafeMutableBufferPointer { ob in
+                let t = tb.baseAddress!, o = ob.baseAddress!
+                Parallel.bands(Hh) { rows in
+                    for y in rows {
+                        for x in 0..<W {
+                            var m: Float = 1
+                            for yy in max(0, y - k)...min(Hh - 1, y + k) { m = min(m, t[yy * W + x]) }
+                            o[y * W + x] = m
+                        }
+                    }
+                }
+            }
+        }
+        guard f > 0 else { return out }
+        return MotionAnalysis.boxMean(Plane(width: W, height: Hh, data: out), radius: f).data
+    }
+
+    static func quantize(_ v: [Float]) -> [UInt8] {
+        v.map { $0.isNaN ? 0 : UInt8(max(0, min(255, ($0 * 255).rounded()))) }
     }
 }
 

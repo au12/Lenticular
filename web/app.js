@@ -408,7 +408,7 @@ async function viewSend(r, alive, onCleanup) {
 }
 
 function renderMergePage(burst, { library, alive, onCleanup, from }) {
-  const defaults = store.settings || { options: { scale: 'auto', sharpen: 'natural', crop: 'original', removeMoving: false, dropBlurry: true, verify: true }, formats: ['dng', 'jpeg'], output: 'mirror' };
+  const defaults = store.settings || { options: { scale: 'auto', sharpen: 'natural', crop: 'original', removeMoving: false, smoothMotion: false, dropBlurry: true, verify: true }, formats: ['dng', 'jpeg'], output: 'mirror' };
   const st = {
     included: new Set(burst.frames.filter((f) => !f.error).map((f) => f.name)),
     reference: null,
@@ -463,6 +463,7 @@ function renderMergePage(burst, { library, alive, onCleanup, from }) {
             <div class="help">Edges that not enough frames covered are trimmed automatically, so nothing ragged is left.</div></div>
           <div style="margin-top:12px">
             ${toggle('removeMoving', 'Erase moving things', 'People, cars and birds that pass through are taken out instead of kept from the reference.')}
+            ${toggle('smoothMotion', 'Smooth moving water', 'Water, waves and leaves that move through the whole burst blend like a long exposure. People and cars passing through are still left out.')}
             ${toggle('dropBlurry', 'Leave out blurry frames', "Frames with camera shake are skipped; partly soft ones count less where they're soft.")}
             ${toggle('verify', 'Verify and repair', 'Checks the result against every frame and re-merges any tile that disagrees.')}
           </div></div>
@@ -907,6 +908,7 @@ async function viewSettings(r, alive, onCleanup) {
           <div class="field"><label for="crop">Crop</label><select id="crop" data-crop>${OPTIONS.crop.map(([v, l]) => `<option value="${v}" ${s.options.crop === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
           <div style="margin-top:12px">
             ${toggle('options.removeMoving', 'Erase moving things', 'People, cars and birds that pass through are taken out.', s.options.removeMoving)}
+            ${toggle('options.smoothMotion', 'Smooth moving water', 'Flowing water and other constant motion blend like a long exposure.', s.options.smoothMotion)}
             ${toggle('options.dropBlurry', 'Leave out blurry frames', 'Frames with camera shake are skipped.', s.options.dropBlurry)}
             ${toggle('options.verify', 'Verify and repair', 'Re-merges any tile that disagrees with the frames.', s.options.verify)}
           </div></div>
