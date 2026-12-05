@@ -138,6 +138,8 @@ services:
 - **Settings** holds the defaults, where files go, the GPU and how many merges keep their zoomable previews.
 - **From Hyperfocal:** set `HYPERFOCAL_LENTICULAR_URL` in [Hyperfocal](https://github.com/au12/Hyperfocal) to Lenticular's address and its photo menu gets *Send to Lenticular* for a burst. Map the same photo share into both containers; Lenticular matches the paths even when the two mount it at different depths.
 
+If something's off: **Settings** says whether a GPU was found and why it isn't used (no `--runtime=nvidia`, no GPU visible, self-test result); a merge that can't save its files names the folder (check the `/output` mapping and PUID/PGID); the first visit to a big folder reads every file's preview once, with progress, and is instant afterwards; and the container log (`docker logs lenticular`) has the rest.
+
 There's no login: keep it on your LAN or behind your reverse proxy's authentication. A merge of 22 frames from a 30 MP camera at 2× used 4 GB of memory and took 12 minutes on 2 CPU cores, 7 of them in the merge itself; that's the part the GPU takes over (alignment stays on the CPU), and more cores speed up both.
 
 ## Using it
