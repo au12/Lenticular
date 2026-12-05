@@ -29,6 +29,9 @@ jobs:
     name: Linux tests
     runs-on: ubuntu-24.04
     container: swift:6.1-noble
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
