@@ -164,10 +164,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           { echo "Build $BUILD from ${GITHUB_SHA::7}."; echo; cat docs/release-notes.md; } > out-notes.md
-          gh release create latest dist/Lenticular.pkg dist/Lenticular.zip --title "Lenticular $VERSION (build $BUILD)" \
-            --notes-file out-notes.md --target "$GITHUB_SHA" --latest
+          # Updated in place, so the download links never go missing. GitHub won't let this
+          # token tag a commit that changes workflow files: then the previous build stays up.
+          if gh release view latest >/dev/null 2>&1; then
+            if ! git push --force origin "$GITHUB_SHA:refs/tags/latest"; then
+              echo "::warning::This commit changes workflow files, so it can't be tagged here; the previous build stays the latest release."
+              exit 0
+            fi
+            gh release upload latest dist/Lenticular.pkg dist/Lenticular.zip --clobber
+            gh release edit latest --title "Lenticular $VERSION (build $BUILD)" --notes-file out-notes.md --latest
+          else
+            gh release create latest dist/Lenticular.pkg dist/Lenticular.zip --title "Lenticular $VERSION (build $BUILD)" \
+              --notes-file out-notes.md --target "$GITHUB_SHA" --latest
+          fi
 
       - name: Publish tagged release
         if: startsWith(github.ref, 'refs/tags/v')
