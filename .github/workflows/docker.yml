@@ -35,7 +35,7 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends libturbojpeg0-dev curl git ca-certificates python3-pip
+          apt-get install -y --no-install-recommends libturbojpeg0-dev curl git ca-certificates python3-pip gcc libc6-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
