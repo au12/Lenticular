@@ -477,6 +477,9 @@ struct API: Sendable {
         let ascii = String(name.map { $0.isASCII && $0 != "\"" && $0 != "\\" ? $0 : "_" })
         let encoded = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? ascii
         headers[.contentDisposition] = "attachment; filename=\"\(ascii)\"; filename*=UTF-8''\(encoded)"
+        // behind nginx (Nginx Proxy Manager, SWAG): stream these hundreds of megabytes straight
+        // through rather than spooling them to the proxy's disk first
+        headers[HTTPField.Name("X-Accel-Buffering")!] = "no"
         if let range = request.headers[.range], let r = API.parseRange(range, size: size) {
             headers[.contentRange] = "bytes \(r.lowerBound)-\(r.upperBound)/\(size)"
             headers[.contentLength] = String(r.count)

@@ -143,6 +143,16 @@ If something's off: **Settings** says whether a GPU was found and why it isn't u
 
 There's no login: keep it on your LAN or behind your reverse proxy's authentication. A merge of 22 frames from a 30 MP camera at 2× used 4 GB of memory and took 12 minutes on 2 CPU cores, 7 of them in the merge itself; that's the part the GPU takes over (alignment stays on the CPU), and more cores speed up both.
 
+### Behind a reverse proxy
+
+Lenticular runs behind a reverse proxy (Nginx Proxy Manager, SWAG, Caddy, Traefik) under a host name of its own, for example `https://lenticular.example.com`. In Nginx Proxy Manager a plain proxy host is all it takes: forward it to `http://<unraid-ip>:8090` and add your SSL certificate. The live progress stream turns nginx's buffering off and sends a keep-alive every 20 seconds, so it outlasts the proxy's timeout, and downloads stream straight through, resumable, without being spooled to the proxy's disk first.
+
+- It needs a host name of its own: a sub-path (`example.com/lenticular`) doesn't work.
+- In Nginx Proxy Manager, WebSockets support isn't needed (leaving it on does no harm). Leave *Cache Assets* off: with it on, browsers can keep the old web UI for up to a day after an update.
+- There's no login. If your proxy also serves anything to the internet, give the host an access list that allows only your LAN (for example `192.168.1.0/24`) and denies everything else, then check it from a phone on mobile data: you should get *403 Forbidden*. Keeping the name out of public DNS doesn't do this on its own, since anyone who knows or guesses the name can still ask your proxy for it.
+- Nginx Proxy Manager believes the `X-Real-IP` header of any request that arrives from a Cloudflare or Amazon CloudFront address, so a request relayed through either can claim a LAN address and pass an IP-only access list. Unless one of them sits in front of your proxy, set `IP_RANGES_FETCH_ENABLED=false` on the Nginx Proxy Manager container.
+- Hyperfocal: set `HYPERFOCAL_LENTICULAR_URL` to the same address.
+
 ## Using it
 
 1. Drop RAW files or a folder on the window. Lenticular splits them into bursts by camera, settings and scene; a pause of a few seconds in the same spot stays one burst.
