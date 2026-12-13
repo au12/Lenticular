@@ -15,8 +15,19 @@ jobs:
     runs-on: macos-15          # Apple silicon
     env:
       BUILD: ${{ github.run_number }}
+      # Developer ID signing + notarization (scripts/apple-sign.sh). Without these secrets
+      # (forks, pull requests from forks) everything still builds, ad-hoc signed.
+      DEVELOPER_ID_APP_P12: ${{ secrets.DEVELOPER_ID_APP_P12 }}
+      DEVELOPER_ID_INSTALLER_P12: ${{ secrets.DEVELOPER_ID_INSTALLER_P12 }}
+      DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Signing setup
+        run: scripts/apple-sign.sh setup
 
       - name: Version
         run: |
@@ -50,6 +61,9 @@ jobs:
           COMMIT="${GITHUB_SHA::7}" ./build.sh 2>&1 | tee out-build.log
           lipo -archs build/Lenticular.app/Contents/MacOS/Lenticular
           lipo build/Lenticular.app/Contents/MacOS/Lenticular -verify_arch arm64
+
+      - name: Sign with Developer ID (hardened runtime)
+        run: scripts/apple-sign.sh app build/Lenticular.app
       - name: Report compile errors
         if: failure()
         run: grep -E "error:" out-build.log | sort -u | head -45 | while IFS= read -r l; do echo "::error::$l"; done || true
@@ -69,8 +83,17 @@ jobs:
         if: failure()
         run: tail -n 40 out-gpu.log | while IFS= read -r l; do echo "::error::$l"; done || true
 
+      - name: Notarize the app
+        run: scripts/apple-sign.sh notarize build/Lenticular.app
+
       - name: Build installer package
-        run: scripts/make_pkg.sh
+        run: scripts/make_pkg.sh            # signed with the Developer ID Installer identity when there is one
+
+      - name: Notarize the installer
+        run: |
+          scripts/apple-sign.sh notarize dist/Lenticular.pkg
+          scripts/apple-sign.sh check dist/Lenticular.pkg
+          scripts/apple-sign.sh check build/Lenticular.app
 
       - name: Install the package like a user would
         run: |

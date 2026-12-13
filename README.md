@@ -44,7 +44,9 @@
 
 ## Install and update
 
-Paste this into Terminal. It downloads the latest installer and opens it, with no Gatekeeper warning (run it again any time to update; it quits Lenticular first):
+**[Download Lenticular.pkg](https://github.com/au12/Lenticular/releases/download/latest/Lenticular.pkg)** and open it. It's signed with a Developer ID and notarized by Apple, so it opens like any other installer.
+
+Or paste this into Terminal, which downloads the latest installer and opens it (run it again any time to update; it quits Lenticular first):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/au12/Lenticular/main/get.sh | bash
@@ -55,8 +57,6 @@ Add `-s -- --silent` after `bash` to install without the installer window (Termi
 The installer puts Lenticular in /Applications and the `lenticular` command in /usr/local/bin, then opens the app.
 
 <p align="center"><img src="docs/screenshots/installer.png" alt="The installer" width="560"></p>
-
-Or **[download Lenticular.pkg](https://github.com/au12/Lenticular/releases/download/latest/Lenticular.pkg)** in a browser. Lenticular isn't signed by a paid Apple Developer account, so macOS will say *"Lenticular.pkg" Not Opened*. Click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway** next to Lenticular.pkg, and confirm. You only do this once.
 
 Building from source: `./install.sh` (Xcode or the Command Line Tools, plus Rust) builds the same package and opens it.
 
